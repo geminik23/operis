@@ -1,0 +1,11 @@
+[package]
+name = "operis"
+version = "0.1.0"
+edition = "2024"
+description = "A Rust SDK for tracking and coordinating work across people, software, and AI agents."
+license = "Apache-2.0"
+
+[dependencies]
+
+[workspace]
+resolver = "3"
