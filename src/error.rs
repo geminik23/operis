@@ -9,7 +9,20 @@ pub enum Error {
     InvalidCommandId,
     EmptyGoal,
     UnchangedGoal,
+    /// Missing and inaccessible tasks are indistinguishable.
     NotFound,
+    UnknownActor,
+    /// Agent-mediated changes require an existing task with access for both parties.
+    AgentCreationDenied,
+    ReadOnly,
+    Unassigned,
+    UnchangedAssignment,
+    OutdatedInput,
+    InvalidReference,
+    AlreadyLinked,
+    NotLinked,
+    Cycle,
+    Blocked,
     /// Read the latest task and reconsider the change before submitting a new intent.
     StaleRevision {
         current: u64,
@@ -30,6 +43,17 @@ impl fmt::Display for Error {
             Self::EmptyGoal => f.write_str("goal must not be blank"),
             Self::UnchangedGoal => f.write_str("goal has not changed"),
             Self::NotFound => f.write_str("task not found"),
+            Self::UnknownActor => f.write_str("unknown workspace participant"),
+            Self::AgentCreationDenied => f.write_str("agent sessions require an existing task"),
+            Self::ReadOnly => f.write_str("task is read-only"),
+            Self::Unassigned => f.write_str("an assignee is required for this input"),
+            Self::UnchangedAssignment => f.write_str("assignment has not changed"),
+            Self::OutdatedInput => f.write_str("input no longer applies to this task"),
+            Self::InvalidReference => f.write_str("reference source and key must not be blank"),
+            Self::AlreadyLinked => f.write_str("link already exists"),
+            Self::NotLinked => f.write_str("link not found"),
+            Self::Cycle => f.write_str("relation would create a cycle"),
+            Self::Blocked => f.write_str("unfinished requirements prevent completion"),
             Self::StaleRevision { current } => {
                 write!(f, "stale task revision; current revision is {current}")
             }

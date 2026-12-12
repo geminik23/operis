@@ -1,4 +1,4 @@
-//! Track manual work in a single trusted, in-memory session.
+//! Track work in an isolated, synchronous in-memory workspace.
 //! No database, background worker, or async runtime is required.
 //!
 //! ```
@@ -15,155 +15,193 @@
 
 mod error;
 mod id;
+mod relations;
+mod store;
 mod task;
 
 pub use error::Error;
 pub use id::{ActorId, CommandId, TaskId};
-pub use task::{Change, Command, HistoryEntry, Task, TaskStatus, TaskVersion};
+pub use relations::{Blockers, ExternalRef, Relation, RelationKind};
+use store::{Caller, Store};
+pub use task::{Basis, Change, Command, HistoryEntry, Input, Task, TaskStatus, TaskVersion};
 
-use std::{
-    collections::{HashMap, hash_map::Entry},
-    time::SystemTime,
-};
-
-struct Record {
-    task: Task,
-    history: Vec<HistoryEntry>,
+/// Host-managed task access. Neither level authorizes external effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Edit,
 }
 
-#[derive(PartialEq, Eq)]
-struct Intent {
-    target: Option<TaskVersion>,
-    change: Change,
-    goal_hash: Option<blake3::Hash>,
-}
-
-/// An isolated, synchronous workspace for one trusted local participant.
-/// Dropping this value discards tasks, history, and command receipts.
+/// The trusted host owns this workspace. Do not expose it directly to untrusted callers.
+/// Its task operations use the local participant, not an unrestricted administrator.
+/// Dropping it discards tasks, access, history, and command receipts.
 pub struct Operis {
-    actor: ActorId,
-    tasks: HashMap<TaskId, Record>,
-    receipts: HashMap<CommandId, (Intent, TaskVersion)>,
+    caller: Caller,
+    store: Store,
+}
+
+/// A bounded host-selected caller. Only the host can select a session or change access.
+pub struct Session<'a> {
+    caller: Caller,
+    store: &'a mut Store,
 }
 
 impl Operis {
-    /// Start a new, empty workspace with its own local actor.
+    /// Start an empty workspace with an automatically registered local actor.
     pub fn memory() -> Self {
-        Self {
-            actor: ActorId::new(),
-            tasks: HashMap::new(),
-            receipts: HashMap::new(),
-        }
-    }
-
-    /// The participant attributed to all changes in this workspace.
-    pub fn actor(&self) -> ActorId {
-        self.actor
-    }
-
-    /// Read the current task, not the state at the time of a past receipt.
-    pub fn get(&self, id: TaskId) -> Result<&Task, Error> {
-        Ok(&self.tasks.get(&id).ok_or(Error::NotFound)?.task)
-    }
-
-    /// Read the confirmed changes in increasing revision order.
-    pub fn history(&self, id: TaskId) -> Result<&[HistoryEntry], Error> {
-        Ok(&self.tasks.get(&id).ok_or(Error::NotFound)?.history)
-    }
-
-    /// Create a distinct open task. Leading and trailing whitespace is trimmed.
-    pub fn create(&mut self, goal: &str) -> Result<TaskVersion, Error> {
-        self.apply(Command::Create(goal))
-    }
-
-    /// Change a goal. A task under review returns to open for the new goal.
-    pub fn update_goal(&mut self, version: TaskVersion, goal: &str) -> Result<TaskVersion, Error> {
-        self.apply(Command::UpdateGoal(version, goal))
-    }
-
-    /// Start open work or return from review to work in progress.
-    pub fn start(&mut self, version: TaskVersion) -> Result<TaskVersion, Error> {
-        self.apply(Command::Start(version))
-    }
-
-    /// Mark work in progress as ready for review without completing it.
-    pub fn request_review(&mut self, version: TaskVersion) -> Result<TaskVersion, Error> {
-        self.apply(Command::RequestReview(version))
-    }
-
-    /// Confirm completion directly from any nonterminal state.
-    pub fn complete(&mut self, version: TaskVersion) -> Result<TaskVersion, Error> {
-        self.apply(Command::Complete(version))
-    }
-
-    /// Cancel unfinished work without removing its history.
-    pub fn cancel(&mut self, version: TaskVersion) -> Result<TaskVersion, Error> {
-        self.apply(Command::Cancel(version))
-    }
-
-    /// Submit a change with a caller-held key instead of making a fresh convenience call.
-    /// Retrying the same operation, target revision, and trimmed goal returns the original receipt even after later changes.
-    /// Rejected calls do not bind the ID.
-    /// Receipts live only in this workspace, with no expiry until it is dropped.
-    pub fn submit(&mut self, id: CommandId, command: Command<'_>) -> Result<TaskVersion, Error> {
-        let intent = Intent {
-            target: command.target(),
-            change: command.change(),
-            goal_hash: command.goal().map(|goal| blake3::hash(goal.as_bytes())),
+        let mut store = Store::default();
+        let caller = Caller {
+            actor: store.register(),
+            agent: None,
         };
-        if let Some((previous, version)) = self.receipts.get(&id) {
-            return if previous == &intent {
-                Ok(*version)
-            } else {
-                Err(Error::CommandConflict)
-            };
-        }
-        let version = self.apply(command)?;
-        self.receipts.insert(id, (intent, version));
-        Ok(version)
+        Self { caller, store }
     }
 
-    fn apply(&mut self, command: Command<'_>) -> Result<TaskVersion, Error> {
-        if command.goal() == Some("") {
-            return Err(Error::EmptyGoal);
-        }
-        let now = SystemTime::now();
-        let record = match command {
-            Command::Create(goal) => loop {
-                let version = TaskVersion {
-                    id: TaskId::new(),
-                    revision: 1,
-                };
-                if let Entry::Vacant(slot) = self.tasks.entry(version.id) {
-                    break slot.insert(Record {
-                        task: Task {
-                            version,
-                            goal: goal.trim().to_owned(),
-                            status: TaskStatus::Open,
-                            created_at: now,
-                            updated_at: now,
-                        },
-                        history: Vec::new(),
-                    });
-                }
-            },
-            Command::UpdateGoal(version, _)
-            | Command::Start(version)
-            | Command::RequestReview(version)
-            | Command::Complete(version)
-            | Command::Cancel(version) => {
-                let record = self.tasks.get_mut(&version.id).ok_or(Error::NotFound)?;
-                record.task.apply(version.revision, command, now)?;
-                record
-            }
-        };
-        let version = record.task.version;
-        record.history.push(HistoryEntry {
-            revision: version.revision,
-            actor: self.actor,
-            at: now,
-            change: command.change(),
-        });
-        Ok(version)
+    /// Register a workspace participant with no access to existing tasks.
+    /// The host owns the mapping to authenticated identities.
+    pub fn register_actor(&mut self) -> ActorId {
+        self.store.register()
     }
+
+    /// Grant or revoke access independently of assignment. Pass `None` to revoke.
+    pub fn set_access(
+        &mut self,
+        id: TaskId,
+        actor: ActorId,
+        access: Option<Access>,
+    ) -> Result<(), Error> {
+        self.store.set_access(id, actor, access)
+    }
+
+    /// Open a session for a participant authenticated by the host.
+    pub fn session(&mut self, actor: ActorId) -> Result<Session<'_>, Error> {
+        self.store.check_actor(actor)?;
+        Ok(Session {
+            caller: Caller { actor, agent: None },
+            store: &mut self.store,
+        })
+    }
+
+    /// Attribute a change to a principal and an intermediary, intersecting their task access.
+    /// These sessions can only act on existing tasks and cannot grant access by creating work.
+    pub fn via_agent(&mut self, actor: ActorId, agent: ActorId) -> Result<Session<'_>, Error> {
+        self.store.check_actor(agent)?;
+        let mut session = self.session(actor)?;
+        session.caller.agent = Some(agent);
+        Ok(session)
+    }
+}
+
+// Both handles expose identical operations; only the owning handle controls identity and grants.
+macro_rules! work_api {
+    () => {
+        /// The authenticated principal attributed to changes on this handle.
+        pub fn actor(&self) -> ActorId {
+            self.caller.actor
+        }
+
+        /// Read the current task. Inaccessible IDs are treated as missing.
+        pub fn get(&self, id: TaskId) -> Result<&Task, Error> {
+            Ok(&self.store.read(self.caller, id)?.task)
+        }
+
+        /// Iterate over visible tasks in unspecified order.
+        pub fn list(&self) -> impl Iterator<Item = &Task> {
+            self.store.list(self.caller)
+        }
+
+        /// Read confirmed changes in increasing revision order.
+        pub fn history(&self, id: TaskId) -> Result<&[HistoryEntry], Error> {
+            Ok(&self.store.read(self.caller, id)?.history)
+        }
+
+        /// Outgoing links whose endpoints are both visible.
+        pub fn relations(&self, id: TaskId) -> Result<Vec<Relation>, Error> {
+            self.store.relations(self.caller, id)
+        }
+
+        /// Inspect incomplete requirements without revealing inaccessible targets.
+        pub fn blockers(&self, id: TaskId) -> Result<Blockers, Error> {
+            self.store.blockers(self.caller, id)
+        }
+
+        /// Create a distinct open task. Leading and trailing whitespace is trimmed.
+        pub fn create(&mut self, goal: &str) -> Result<TaskVersion, Error> {
+            self.execute(Command::Create(goal))
+        }
+
+        /// Change a goal. A task under review returns to open for the new goal.
+        pub fn update_goal(
+            &mut self,
+            version: TaskVersion,
+            goal: &str,
+        ) -> Result<TaskVersion, Error> {
+            self.execute(Command::UpdateGoal(version, goal))
+        }
+
+        /// Assign one participant or clear the assignment. This does not grant access.
+        pub fn assign(
+            &mut self,
+            version: TaskVersion,
+            assignee: Option<ActorId>,
+        ) -> Result<TaskVersion, Error> {
+            self.execute(Command::Assign(version, assignee))
+        }
+
+        /// Add a child or prerequisite. Requires edit access to the source and read access to the target.
+        pub fn link(&mut self, version: TaskVersion, link: Relation) -> Result<TaskVersion, Error> {
+            self.execute(Command::Link(version, link))
+        }
+
+        /// Remove an exact outgoing relationship without modifying its target.
+        pub fn unlink(
+            &mut self,
+            version: TaskVersion,
+            link: Relation,
+        ) -> Result<TaskVersion, Error> {
+            self.execute(Command::Unlink(version, link))
+        }
+
+        /// Start open work or return from review to work in progress.
+        pub fn start(&mut self, version: TaskVersion) -> Result<TaskVersion, Error> {
+            self.execute(Command::Start(version))
+        }
+
+        /// Mark work in progress as ready for review without completing it.
+        pub fn request_review(&mut self, version: TaskVersion) -> Result<TaskVersion, Error> {
+            self.execute(Command::RequestReview(version))
+        }
+
+        /// Confirm completion once every required child and prerequisite is complete.
+        pub fn complete(&mut self, version: TaskVersion) -> Result<TaskVersion, Error> {
+            self.execute(Command::Complete(version))
+        }
+
+        /// Cancel unfinished work without removing its history.
+        pub fn cancel(&mut self, version: TaskVersion) -> Result<TaskVersion, Error> {
+            self.execute(Command::Cancel(version))
+        }
+
+        /// Express a new intent without retaining a retry key.
+        pub fn execute(&mut self, command: Command<'_>) -> Result<TaskVersion, Error> {
+            self.store.submit(self.caller, None, command)
+        }
+
+        /// Submit a change with a caller-held retry key. Rejected calls do not reserve the key.
+        /// A matching caller with current read access can recover the original receipt until the workspace is dropped.
+        pub fn submit(
+            &mut self,
+            id: CommandId,
+            command: Command<'_>,
+        ) -> Result<TaskVersion, Error> {
+            self.store.submit(self.caller, Some(id), command)
+        }
+    };
+}
+
+impl Operis {
+    work_api!();
+}
+impl Session<'_> {
+    work_api!();
 }

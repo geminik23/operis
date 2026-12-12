@@ -29,7 +29,7 @@ opaque_id!(
 opaque_id!(
     ActorId,
     "actor_",
-    "Identity of the local participant, not a credential."
+    "Workspace participant identity, not a credential."
 );
 
 impl TaskId {
