@@ -6,6 +6,8 @@ description = "A Rust SDK for tracking and coordinating work across people, soft
 license = "Apache-2.0"
 
 [dependencies]
+blake3 = { version = "1", features = ["pure"] }
+uuid = { version = "1", features = ["v4"] }
 
 [workspace]
 resolver = "3"
