@@ -2,6 +2,7 @@ use crate::{Error, TaskId};
 
 /// Links point from the work being edited to a child or prerequisite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 pub enum RelationKind {
     RequiredChild,
     OptionalChild,
@@ -10,6 +11,7 @@ pub enum RelationKind {
 
 /// A child belongs to the containment graph; only required children and prerequisites block completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 pub struct Relation {
     pub kind: RelationKind,
     pub target: TaskId,
@@ -38,6 +40,7 @@ pub struct Blockers {
 
 /// A host-owned reference, not an instruction to fetch data or grant access.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 pub struct ExternalRef {
     source: String,
     key: String,

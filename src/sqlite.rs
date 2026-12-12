@@ -1,0 +1,449 @@
+//! One durable workspace per SQLite file. The connection thread never runs host callbacks.
+use crate::{
+    Access, ActorId, Blockers, Change, Command, CommandId, Cursor, Error, HistoryEntry, Page,
+    Relation, Task, TaskId, TaskVersion,
+    store::{Caller, Intent, Storage},
+};
+use std::{path::Path, time::Duration};
+use tokio_rusqlite::{
+    Connection,
+    rusqlite::{self, OptionalExtension, Transaction, TransactionBehavior, params},
+};
+
+const SCHEMA: &str = "
+CREATE TABLE actors(id TEXT PRIMARY KEY NOT NULL);
+CREATE TABLE workspace(local_actor TEXT NOT NULL REFERENCES actors(id));
+CREATE TABLE tasks(id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL, links TEXT NOT NULL,
+    goal TEXT GENERATED ALWAYS AS (json_extract(body, '$.goal')) VIRTUAL NOT NULL);
+CREATE INDEX ordered_tasks ON tasks(goal,id);
+CREATE TABLE permissions(actor TEXT REFERENCES actors(id), task TEXT REFERENCES tasks(id), edit INTEGER NOT NULL, PRIMARY KEY(actor,task)) WITHOUT ROWID;
+CREATE TABLE history(task TEXT REFERENCES tasks(id), revision INTEGER, event TEXT NOT NULL, PRIMARY KEY(task,revision)) WITHOUT ROWID;
+CREATE TABLE receipts(id TEXT PRIMARY KEY NOT NULL, intent TEXT NOT NULL, task TEXT NOT NULL, revision INTEGER NOT NULL,
+    FOREIGN KEY(task,revision) REFERENCES history(task,revision));
+PRAGMA application_id = 1330664019;
+PRAGMA user_version = 1;";
+
+fn storage(_: rusqlite::Error) -> Error {
+    Error::Storage
+}
+fn encode(value: &impl serde::Serialize) -> Result<String, Error> {
+    serde_json::to_string(value).map_err(|_| Error::Storage)
+}
+fn decode<T: serde::de::DeserializeOwned>(text: String) -> Result<T, Error> {
+    serde_json::from_str(&text).map_err(|_| Error::InvalidStore)
+}
+
+fn decode_task(id: TaskId, body: String) -> Result<Task, Error> {
+    let task: Task = decode(body)?;
+    if task.version.id != id
+        || task.version.revision == 0
+        || task.version.revision > i64::MAX as u64
+    {
+        return Err(Error::InvalidStore);
+    }
+    Ok(task)
+}
+
+fn initialize(conn: &mut rusqlite::Connection) -> Result<ActorId, Error> {
+    conn.busy_timeout(Duration::from_secs(5)).map_err(storage)?;
+    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
+        .map_err(storage)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let app: u32 = tx
+        .query_row("PRAGMA application_id", [], |r| r.get(0))
+        .map_err(storage)?;
+    let format: u32 = tx
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(storage)?;
+    let local = match (app, format) {
+        (0, 0)
+            if tx
+                .query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .map_err(storage)? =>
+        {
+            let local = ActorId::new();
+            tx.execute_batch(SCHEMA).map_err(storage)?;
+            tx.execute("INSERT INTO actors VALUES (?)", [local.to_string()])
+                .map_err(storage)?;
+            tx.execute("INSERT INTO workspace VALUES (?)", [local.to_string()])
+                .map_err(storage)?;
+            local
+        }
+        (1330664019, 1) => {
+            let id: String = tx
+                .query_row(
+                    "SELECT local_actor FROM workspace JOIN actors ON id=local_actor",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|_| Error::InvalidStore)?;
+            id.parse().map_err(|_| Error::InvalidStore)?
+        }
+        _ => return Err(Error::InvalidStore),
+    };
+    tx.commit().map_err(|_| Error::OutcomeUnknown)?;
+    Ok(local)
+}
+
+/// Trusted host handle. Each open file uses a dedicated SQLite connection thread.
+pub struct Sqlite {
+    local: SqliteSession,
+}
+
+/// A scoped async handle. Reads return owned values, not references into a global snapshot.
+#[derive(Clone)]
+pub struct SqliteSession {
+    connection: Connection,
+    workspace: ActorId,
+    caller: Caller,
+}
+
+impl Sqlite {
+    /// Create or reopen a file without replacing an unknown schema.
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = path.as_ref();
+        if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+            return Err(Error::InvalidStore);
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+        let connection = Connection::open_with_flags(path, flags)
+            .await
+            .map_err(storage)?;
+        let actor = connection
+            .call_raw(initialize)
+            .await
+            .map_err(|_| Error::Storage)??;
+        Ok(Self {
+            local: SqliteSession {
+                connection,
+                workspace: actor,
+                caller: Caller { actor, agent: None },
+            },
+        })
+    }
+
+    /// The same local participant is restored on each open of the file.
+    pub fn local(&self) -> &SqliteSession {
+        &self.local
+    }
+
+    /// Register a participant without access to existing work.
+    pub async fn register_actor(&self) -> Result<ActorId, Error> {
+        self.local
+            .write(|tx| {
+                let id = ActorId::new();
+                tx.execute("INSERT INTO actors VALUES (?)", [id.to_string()])
+                    .map_err(storage)?;
+                Ok(id)
+            })
+            .await
+    }
+
+    /// Only the trusted host should map authenticated identities to sessions.
+    pub async fn session(&self, actor: ActorId) -> Result<SqliteSession, Error> {
+        self.scoped(Caller { actor, agent: None }).await
+    }
+
+    /// Intersect access on every operation, including retries and page requests.
+    pub async fn via_agent(&self, actor: ActorId, agent: ActorId) -> Result<SqliteSession, Error> {
+        self.scoped(Caller {
+            actor,
+            agent: Some(agent),
+        })
+        .await
+    }
+
+    async fn scoped(&self, caller: Caller) -> Result<SqliteSession, Error> {
+        self.local
+            .read(move |tx| {
+                tx.check_actor(caller.actor)?;
+                if let Some(agent) = caller.agent {
+                    tx.check_actor(agent)?;
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(SqliteSession {
+            caller,
+            ..self.local.clone()
+        })
+    }
+
+    /// Grant or revoke task access without changing the task's assignee.
+    pub async fn set_access(
+        &self,
+        id: TaskId,
+        actor: ActorId,
+        access: Option<Access>,
+    ) -> Result<(), Error> {
+        self.local.write(move |tx| {
+            tx.check_actor(actor)?;
+            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?)", [id.to_string()], |r| r.get::<_,bool>(0)).map_err(storage)? { return Err(Error::NotFound); }
+            if let Some(level) = access {
+                tx.execute("INSERT INTO permissions VALUES (?,?,?) ON CONFLICT(actor,task) DO UPDATE SET edit=excluded.edit", params![actor.to_string(), id.to_string(), level==Access::Edit]).map_err(storage)?;
+            } else {
+                tx.execute("DELETE FROM permissions WHERE actor=? AND task=?", [actor.to_string(), id.to_string()]).map_err(storage)?;
+            }
+            Ok(())
+        }).await
+    }
+
+    /// Close this connection, including its scoped handles. Other connections are independent.
+    pub async fn close(self) -> Result<(), Error> {
+        self.local
+            .connection
+            .close()
+            .await
+            .map_err(|_| Error::Storage)
+    }
+}
+
+impl SqliteSession {
+    pub fn actor(&self) -> ActorId {
+        self.caller.actor
+    }
+
+    async fn read<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        self.connection
+            .call_raw(move |conn| {
+                let tx = conn.transaction().map_err(storage)?;
+                f(&tx)
+            })
+            .await
+            .map_err(|_| Error::Storage)?
+    }
+
+    async fn write<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Transaction<'_>) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        self.connection
+            .call_raw(move |conn| {
+                // Reserve the writer before checking permissions or the command ledger, even across connections.
+                let mut tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(storage)?;
+                let result = f(&mut tx)?;
+                tx.commit().map_err(|_| Error::OutcomeUnknown)?;
+                Ok(result)
+            })
+            .await
+            .map_err(|_| Error::OutcomeUnknown)?
+    }
+
+    /// Submit one logical command. Keep the key before awaiting and reuse it if the response is lost.
+    pub async fn submit(&self, key: CommandId, command: Command<'_>) -> Result<TaskVersion, Error> {
+        let caller = self.caller;
+        // Only the four variants with borrowed payloads need to copy data into the connection thread.
+        macro_rules! send {
+            ($command:expr) => {
+                self.write(move |tx| tx.submit(caller, Some(key), $command))
+                    .await
+            };
+        }
+        use Command::*;
+        match command {
+            Create(goal) => {
+                let text = goal.to_owned();
+                send!(Create(&text))
+            }
+            UpdateGoal(v, goal) => {
+                let text = goal.to_owned();
+                send!(UpdateGoal(v, &text))
+            }
+            Attach(v, reference) => {
+                let r = reference.clone();
+                send!(Attach(v, &r))
+            }
+            Detach(v, reference) => {
+                let r = reference.clone();
+                send!(Detach(v, &r))
+            }
+            Start(v) => send!(Start(v)),
+            RequestReview(v) => send!(RequestReview(v)),
+            Complete(v) => send!(Complete(v)),
+            Cancel(v) => send!(Cancel(v)),
+            Assign(v, actor) => send!(Assign(v, actor)),
+            Link(v, r) => send!(Link(v, r)),
+            Unlink(v, r) => send!(Unlink(v, r)),
+        }
+    }
+
+    pub async fn get(&self, id: TaskId) -> Result<Task, Error> {
+        let caller = self.caller;
+        self.read(move |tx| {
+            tx.permission(caller, id)?;
+            tx.task(id)
+        })
+        .await
+    }
+
+    pub async fn history(&self, id: TaskId) -> Result<Vec<HistoryEntry>, Error> {
+        let caller = self.caller;
+        self.read(move |tx| {
+            tx.permission(caller, id)?;
+            let mut stmt = tx
+                .prepare("SELECT event FROM history WHERE task=? ORDER BY revision")
+                .map_err(storage)?;
+            stmt.query_map([id.to_string()], |r| r.get(0))
+                .map_err(storage)?
+                .map(|row| decode(row.map_err(storage)?))
+                .collect()
+        })
+        .await
+    }
+
+    pub async fn relations(&self, id: TaskId) -> Result<Vec<Relation>, Error> {
+        let caller = self.caller;
+        self.read(move |tx| tx.relations(caller, id)).await
+    }
+
+    pub async fn blockers(&self, id: TaskId) -> Result<Blockers, Error> {
+        let caller = self.caller;
+        self.read(move |tx| tx.blockers(caller, id)).await
+    }
+
+    /// Count and page only visible tasks, in goal and ID order, within one read transaction.
+    pub async fn page(&self, limit: usize, after: Option<&Cursor>) -> Result<Page, Error> {
+        let (workspace, caller) = (self.workspace, self.caller);
+        let start = Page::check(workspace, caller, limit, after)?
+            .map(|(goal, id)| (goal.to_owned(), id.to_string()))
+            .unwrap_or_default();
+        self.read(move |tx| {
+            const VISIBLE: &str = " FROM tasks t JOIN permissions p ON p.task=t.id AND p.actor=?1
+                WHERE EXISTS (SELECT 1 FROM permissions a WHERE a.task=t.id AND a.actor=?2)";
+            let actor = caller.actor.to_string();
+            let agent = caller.agent.unwrap_or(caller.actor).to_string();
+            let count: i64 = tx.query_row(&format!("SELECT COUNT(*){VISIBLE}"), [&actor,&agent], |r| r.get(0)).map_err(storage)?;
+                        let total = usize::try_from(count).map_err(|_| Error::InvalidStore)?;
+            let mut stmt = tx.prepare(&format!("SELECT t.id,t.body{VISIBLE} AND (t.goal,t.id) > (?3,?4) ORDER BY t.goal,t.id LIMIT ?5")).map_err(storage)?;
+            let items = stmt.query_map(params![actor, agent, start.0, start.1, (limit+1) as i64], |r| Ok((r.get::<_,String>(0)?,r.get(1)?))).map_err(storage)?.map(|row| {
+                            let (id, body) = row.map_err(storage)?;
+                            decode_task(id.parse().map_err(|_| Error::InvalidStore)?,body)
+                        }).collect::<Result<Vec<_>,Error>>()?;
+            Ok(Page::finish(workspace, caller, limit, total, items))
+        }).await
+    }
+}
+
+impl Storage for Transaction<'_> {
+    fn check_actor(&self, actor: ActorId) -> Result<(), Error> {
+        if self
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM actors WHERE id=?)",
+                [actor.to_string()],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(storage)?
+        {
+            Ok(())
+        } else {
+            Err(Error::UnknownActor)
+        }
+    }
+    fn access(&self, id: TaskId, actor: ActorId) -> Result<Option<Access>, Error> {
+        self.query_row(
+            "SELECT edit FROM permissions WHERE actor=? AND task=?",
+            [actor.to_string(), id.to_string()],
+            |row| {
+                Ok(if row.get::<_, bool>(0)? {
+                    Access::Edit
+                } else {
+                    Access::Read
+                })
+            },
+        )
+        .optional()
+        .map_err(storage)
+    }
+    fn task(&self, id: TaskId) -> Result<Task, Error> {
+        decode_task(
+            id,
+            self.query_row("SELECT body FROM tasks WHERE id=?", [id.to_string()], |r| {
+                r.get(0)
+            })
+            .map_err(storage)?,
+        )
+    }
+    fn links(&self, id: TaskId) -> Result<Vec<Relation>, Error> {
+        decode(
+            self.query_row(
+                "SELECT links FROM tasks WHERE id=?",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(storage)?,
+        )
+    }
+    fn receipt(&self, id: CommandId) -> Result<Option<(Intent, TaskVersion)>, Error> {
+        let row: Option<(String, String, i64)> = self
+            .query_row(
+                "SELECT intent,task,revision FROM receipts WHERE id=?",
+                [id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(storage)?;
+        row.map(|(text, id, revision)| {
+            Ok((
+                decode(text)?,
+                TaskVersion {
+                    id: id.parse().map_err(|_| Error::InvalidStore)?,
+                    revision: u64::try_from(revision).map_err(|_| Error::InvalidStore)?,
+                },
+            ))
+        })
+        .transpose()
+    }
+    fn save(
+        &mut self,
+        task: Task,
+        links: Vec<Relation>,
+        event: HistoryEntry,
+        receipt: Option<(CommandId, Intent)>,
+    ) -> Result<(), Error> {
+        let id = task.version.id.to_string();
+        let revision = i64::try_from(event.revision).map_err(|_| Error::Storage)?;
+        let body = encode(&task)?;
+        let edges = encode(&links)?;
+        if event.change == Change::Created {
+            self.execute(
+                "INSERT INTO tasks(id,body,links) VALUES (?,?,?)",
+                params![id, body, edges],
+            )
+            .map_err(storage)?;
+            self.execute(
+                "INSERT INTO permissions VALUES (?,?,1)",
+                params![event.actor.to_string(), id],
+            )
+            .map_err(storage)?;
+        } else {
+            self.execute(
+                "UPDATE tasks SET body=?, links=? WHERE id=?",
+                params![body, edges, id],
+            )
+            .map_err(storage)?;
+        }
+        self.execute(
+            "INSERT INTO history VALUES (?,?,?)",
+            params![id, revision, encode(&event)?],
+        )
+        .map_err(storage)?;
+        if let Some((key, intent)) = receipt {
+            self.execute(
+                "INSERT INTO receipts VALUES (?,?,?,?)",
+                params![key.to_string(), encode(&intent)?, id, revision],
+            )
+            .map_err(storage)?;
+        }
+        Ok(())
+    }
+}

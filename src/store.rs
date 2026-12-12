@@ -1,12 +1,13 @@
 use crate::{
-    Access, ActorId, Blockers, Change, Command, CommandId, Error, HistoryEntry, Relation, Task,
-    TaskId, TaskStatus, TaskVersion,
+    Access, ActorId, Blockers, Change, Command, CommandId, Cursor, Error, HistoryEntry, Page,
+    Relation, Task, TaskId, TaskStatus, TaskVersion,
 };
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, HashSet},
     time::SystemTime,
 };
 
+#[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Caller {
     pub actor: ActorId,
@@ -20,28 +21,14 @@ pub(crate) struct Record {
     access: HashMap<ActorId, Access>,
 }
 
-impl Record {
-    fn access(&self, caller: Caller) -> Option<Access> {
-        let principal = *self.access.get(&caller.actor)?;
-        let Some(agent) = caller.agent else {
-            return Some(principal);
-        };
-        let agent = *self.access.get(&agent)?;
-        Some(if principal == Access::Edit && agent == Access::Edit {
-            Access::Edit
-        } else {
-            Access::Read
-        })
-    }
-}
-
-#[derive(PartialEq, Eq)]
-struct Intent {
+#[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Intent {
     caller: Caller,
     target: Option<TaskVersion>,
     change: Change,
     related: Option<TaskId>,
-    text_hash: Option<blake3::Hash>,
+    text_hash: Option<[u8; 32]>,
 }
 
 impl Intent {
@@ -62,33 +49,211 @@ impl Intent {
             target: command.target(),
             change: command.change(),
             related: command.relation().map(|link| link.target),
-            text_hash,
+            text_hash: text_hash.map(Into::into),
         }
     }
 }
 
-#[derive(Default)]
+// Each operation sees one consistent view. A writer owns it through receipt publication.
+pub(crate) trait Storage {
+    fn check_actor(&self, actor: ActorId) -> Result<(), Error>;
+    fn access(&self, id: TaskId, actor: ActorId) -> Result<Option<Access>, Error>;
+    fn task(&self, id: TaskId) -> Result<Task, Error>;
+    fn links(&self, id: TaskId) -> Result<Vec<Relation>, Error>;
+    fn receipt(&self, id: CommandId) -> Result<Option<(Intent, TaskVersion)>, Error>;
+    fn save(
+        &mut self,
+        task: Task,
+        links: Vec<Relation>,
+        event: HistoryEntry,
+        receipt: Option<(CommandId, Intent)>,
+    ) -> Result<(), Error>;
+
+    fn permission(&self, caller: Caller, id: TaskId) -> Result<Access, Error> {
+        let principal = self.access(id, caller.actor)?.ok_or(Error::NotFound)?;
+        let Some(agent) = caller.agent else {
+            return Ok(principal);
+        };
+        let agent = self.access(id, agent)?.ok_or(Error::NotFound)?;
+        Ok(if principal == Access::Edit && agent == Access::Edit {
+            Access::Edit
+        } else {
+            Access::Read
+        })
+    }
+
+    fn relations(&self, caller: Caller, id: TaskId) -> Result<Vec<Relation>, Error> {
+        self.permission(caller, id)?;
+        let mut result = Vec::new();
+        for link in self.links(id)? {
+            match self.permission(caller, link.target) {
+                Ok(_) => result.push(link),
+                Err(Error::NotFound) => (),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(result)
+    }
+
+    fn blockers(&self, caller: Caller, id: TaskId) -> Result<Blockers, Error> {
+        self.permission(caller, id)?;
+        let mut result = Blockers::default();
+        for link in self.links(id)? {
+            if !link.required() || self.task(link.target)?.status == TaskStatus::Completed {
+                continue;
+            }
+            match self.permission(caller, link.target) {
+                Ok(_) => result.visible.push(link),
+                Err(Error::NotFound) => result.restricted = true,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(result)
+    }
+
+    // Hidden edges count for cycle detection, not for disclosure.
+    fn reaches(
+        &self,
+        from: TaskId,
+        to: TaskId,
+        follow: fn(Relation) -> bool,
+    ) -> Result<bool, Error> {
+        let mut pending = vec![from];
+        let mut visited = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if id == to {
+                return Ok(true);
+            }
+            if visited.insert(id) {
+                pending.extend(
+                    self.links(id)?
+                        .into_iter()
+                        .filter(|edge| follow(*edge))
+                        .map(|edge| edge.target),
+                );
+            }
+        }
+        Ok(false)
+    }
+
+    fn submit(
+        &mut self,
+        caller: Caller,
+        key: Option<CommandId>,
+        command: Command<'_>,
+    ) -> Result<TaskVersion, Error> {
+        // Recheck visibility before replay, but check stale revisions only for new changes.
+        let target = command.target();
+        let access = target.map(|v| self.permission(caller, v.id)).transpose()?;
+        if target.is_none() && caller.agent.is_some() {
+            return Err(Error::AgentCreationDenied);
+        }
+        if let Some(link) = command.relation() {
+            self.permission(caller, link.target)?;
+        }
+        let pending = key.map(|id| (id, Intent::new(caller, command)));
+        if let Some((id, intent)) = &pending
+            && let Some((previous, version)) = self.receipt(*id)?
+        {
+            if previous.caller != caller {
+                return Err(Error::CommandConflict);
+            }
+            self.permission(caller, version.id)?;
+            return if previous == *intent {
+                Ok(version)
+            } else {
+                Err(Error::CommandConflict)
+            };
+        }
+        let now = SystemTime::now();
+        let (task, links) = if let Some(version) = target {
+            if access != Some(Access::Edit) {
+                return Err(Error::ReadOnly);
+            }
+            let id = version.id;
+            let mut task = self.task(id)?;
+            task.check_edit(version.revision)?;
+            let mut links = self.links(id)?;
+            match command {
+                Command::Assign(_, Some(actor)) => self.check_actor(actor)?,
+                Command::Link(_, link) => {
+                    if links
+                        .iter()
+                        .any(|e| e.target == link.target && e.child() == link.child())
+                    {
+                        return Err(Error::AlreadyLinked);
+                    }
+                    if (link.child() && self.reaches(link.target, id, Relation::child)?)
+                        || (link.required() && self.reaches(link.target, id, Relation::required)?)
+                    {
+                        return Err(Error::Cycle);
+                    }
+                    links.push(link);
+                }
+                Command::Unlink(_, link) => {
+                    let i = links
+                        .iter()
+                        .position(|e| *e == link)
+                        .ok_or(Error::NotLinked)?;
+                    links.remove(i);
+                }
+                Command::Complete(_) => {
+                    let blockers = self.blockers(caller, id)?;
+                    if blockers.restricted || !blockers.visible.is_empty() {
+                        return Err(Error::Blocked);
+                    }
+                }
+                _ => {}
+            }
+            task.apply(command, now)?;
+            (task, links)
+        } else {
+            let goal = command
+                .goal()
+                .filter(|g| !g.is_empty())
+                .ok_or(Error::EmptyGoal)?;
+            (
+                Task::new(TaskId::new(), goal, caller.actor, now),
+                Vec::new(),
+            )
+        };
+        let version = task.version;
+        let event = HistoryEntry {
+            revision: version.revision,
+            actor: caller.actor,
+            acting_agent: caller.agent,
+            at: now,
+            change: command.change(),
+        };
+        self.save(task, links, event, pending)?;
+        Ok(version)
+    }
+}
+
 pub(crate) struct Store {
+    pub workspace: ActorId,
     actors: HashSet<ActorId>,
     tasks: HashMap<TaskId, Record>,
     receipts: HashMap<CommandId, (Intent, TaskVersion)>,
 }
 
 impl Store {
+    pub fn new() -> Self {
+        let workspace = ActorId::new();
+        Self {
+            workspace,
+            actors: HashSet::from([workspace]),
+            tasks: HashMap::new(),
+            receipts: HashMap::new(),
+        }
+    }
+
     pub fn register(&mut self) -> ActorId {
         loop {
             let actor = ActorId::new();
             if self.actors.insert(actor) {
                 return actor;
             }
-        }
-    }
-
-    pub fn check_actor(&self, actor: ActorId) -> Result<(), Error> {
-        if self.actors.contains(&actor) {
-            Ok(())
-        } else {
-            Err(Error::UnknownActor)
         }
     }
 
@@ -109,172 +274,84 @@ impl Store {
     }
 
     pub fn read(&self, caller: Caller, id: TaskId) -> Result<&Record, Error> {
-        self.tasks
-            .get(&id)
-            .filter(|r| r.access(caller).is_some())
-            .ok_or(Error::NotFound)
+        self.permission(caller, id)?;
+        self.tasks.get(&id).ok_or(Error::NotFound)
     }
 
     pub fn list(&self, caller: Caller) -> impl Iterator<Item = &Task> {
         self.tasks
-            .values()
-            .filter(move |r| r.access(caller).is_some())
-            .map(|r| &r.task)
-    }
-
-    pub fn relations(&self, caller: Caller, id: TaskId) -> Result<Vec<Relation>, Error> {
-        Ok(self
-            .read(caller, id)?
-            .links
             .iter()
-            .copied()
-            .filter(|link| self.read(caller, link.target).is_ok())
-            .collect())
+            .filter(move |(id, _)| self.permission(caller, **id).is_ok())
+            .map(|(_, r)| &r.task)
     }
 
-    fn unfinished<'a>(&'a self, record: &'a Record) -> impl Iterator<Item = Relation> + 'a {
-        record.links.iter().copied().filter(|link| {
-            link.required() && self.tasks[&link.target].task.status != TaskStatus::Completed
-        })
-    }
-
-    pub fn blockers(&self, caller: Caller, id: TaskId) -> Result<Blockers, Error> {
-        let mut result = Blockers::default();
-        for link in self.unfinished(self.read(caller, id)?) {
-            if self.read(caller, link.target).is_ok() {
-                result.visible.push(link);
-            } else {
-                result.restricted = true;
-            }
-        }
-        Ok(result)
-    }
-
-    // Check containment and completion waits independently, including paths hidden from the caller.
-    fn reaches(&self, from: TaskId, to: TaskId, follow: fn(Relation) -> bool) -> bool {
-        let mut pending = vec![from];
-        let mut visited = HashSet::new();
-        while let Some(id) = pending.pop() {
-            if id == to {
-                return true;
-            }
-            if visited.insert(id) {
-                pending.extend(
-                    self.tasks[&id]
-                        .links
-                        .iter()
-                        .filter(|edge| follow(**edge))
-                        .map(|edge| edge.target),
-                );
-            }
-        }
-        false
-    }
-
-    fn validate(&self, record: &Record, command: Command<'_>) -> Result<(), Error> {
-        let id = record.task.version.id;
-        match command {
-            Command::Assign(_, Some(actor)) => self.check_actor(actor)?,
-            Command::Link(_, link) => {
-                if record
-                    .links
-                    .iter()
-                    .any(|edge| edge.target == link.target && edge.child() == link.child())
-                {
-                    return Err(Error::AlreadyLinked);
-                }
-                if (link.child() && self.reaches(link.target, id, Relation::child))
-                    || (link.required() && self.reaches(link.target, id, Relation::required))
-                {
-                    return Err(Error::Cycle);
-                }
-            }
-            Command::Unlink(_, link) if !record.links.contains(&link) => {
-                return Err(Error::NotLinked);
-            }
-            Command::Complete(_) if self.unfinished(record).next().is_some() => {
-                return Err(Error::Blocked);
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    pub fn submit(
-        &mut self,
+    pub fn page(
+        &self,
         caller: Caller,
-        key: Option<CommandId>,
-        command: Command<'_>,
-    ) -> Result<TaskVersion, Error> {
-        // Check both ends before examining receipts, revisions, or the existence of a link.
-        let target = command.target();
-        if let Some(version) = target {
-            self.read(caller, version.id)?;
-        } else if caller.agent.is_some() {
-            return Err(Error::AgentCreationDenied);
-        }
-        if let Some(link) = command.relation() {
-            self.read(caller, link.target)?;
-        }
-        let pending = key.map(|id| (id, Intent::new(caller, command)));
-        if let Some((id, intent)) = &pending
-            && let Some((previous, version)) = self.receipts.get(id)
-        {
-            if previous.caller != caller {
-                return Err(Error::CommandConflict);
-            }
-            self.read(caller, version.id)?;
-            return if previous == intent {
-                Ok(*version)
-            } else {
-                Err(Error::CommandConflict)
-            };
-        }
-        let now = SystemTime::now();
-        let record = if let Some(version) = target {
-            let existing = self.read(caller, version.id)?;
-            if existing.access(caller) != Some(Access::Edit) {
-                return Err(Error::ReadOnly);
-            }
-            existing.task.check_edit(version.revision)?;
-            self.validate(existing, command)?;
-            let record = self.tasks.get_mut(&version.id).ok_or(Error::NotFound)?;
-            record.task.apply(command, now)?;
-            match command {
-                Command::Link(_, link) => record.links.push(link),
-                Command::Unlink(_, link) => record.links.retain(|edge| *edge != link),
-                _ => {}
-            }
-            record
+        limit: usize,
+        after: Option<&Cursor>,
+    ) -> Result<Page, Error> {
+        let start = Page::check(self.workspace, caller, limit, after)?;
+        let mut visible: Vec<_> = self.list(caller).collect();
+        let total = visible.len();
+        visible.retain(|t| start.is_none_or(|s| (t.goal.as_str(), t.version.id) > s));
+        visible.sort_unstable_by(|a, b| a.goal.cmp(&b.goal).then(a.version.id.cmp(&b.version.id)));
+        let items = visible.into_iter().take(limit + 1).cloned().collect();
+        Ok(Page::finish(self.workspace, caller, limit, total, items))
+    }
+}
+
+impl Storage for Store {
+    fn check_actor(&self, actor: ActorId) -> Result<(), Error> {
+        if self.actors.contains(&actor) {
+            Ok(())
         } else {
-            let goal = command
-                .goal()
-                .filter(|goal| !goal.is_empty())
-                .ok_or(Error::EmptyGoal)?;
-            loop {
-                let id = TaskId::new();
-                if let Entry::Vacant(slot) = self.tasks.entry(id) {
-                    let access = HashMap::from([(caller.actor, Access::Edit)]);
-                    break slot.insert(Record {
-                        task: Task::new(id, goal, caller.actor, now),
-                        history: Vec::new(),
-                        links: Vec::new(),
-                        access,
-                    });
-                }
-            }
-        };
-        let version = record.task.version;
-        record.history.push(HistoryEntry {
-            revision: version.revision,
-            actor: caller.actor,
-            acting_agent: caller.agent,
-            at: now,
-            change: command.change(),
-        });
-        if let Some((id, intent)) = pending {
+            Err(Error::UnknownActor)
+        }
+    }
+    fn access(&self, id: TaskId, actor: ActorId) -> Result<Option<Access>, Error> {
+        Ok(self
+            .tasks
+            .get(&id)
+            .and_then(|r| r.access.get(&actor).copied()))
+    }
+    fn task(&self, id: TaskId) -> Result<Task, Error> {
+        Ok(self.tasks.get(&id).ok_or(Error::NotFound)?.task.clone())
+    }
+    fn links(&self, id: TaskId) -> Result<Vec<Relation>, Error> {
+        Ok(self.tasks.get(&id).ok_or(Error::NotFound)?.links.clone())
+    }
+    fn receipt(&self, id: CommandId) -> Result<Option<(Intent, TaskVersion)>, Error> {
+        Ok(self.receipts.get(&id).cloned())
+    }
+    fn save(
+        &mut self,
+        task: Task,
+        links: Vec<Relation>,
+        event: HistoryEntry,
+        receipt: Option<(CommandId, Intent)>,
+    ) -> Result<(), Error> {
+        let version = task.version;
+        if event.change == Change::Created {
+            let std::collections::hash_map::Entry::Vacant(slot) = self.tasks.entry(version.id)
+            else {
+                return Err(Error::Storage);
+            };
+            slot.insert(Record {
+                task,
+                links,
+                history: vec![event],
+                access: HashMap::from([(event.actor, Access::Edit)]),
+            });
+        } else {
+            let record = self.tasks.get_mut(&version.id).ok_or(Error::NotFound)?;
+            record.task = task;
+            record.links = links;
+            record.history.push(event);
+        }
+        if let Some((id, intent)) = receipt {
             self.receipts.insert(id, (intent, version));
         }
-        Ok(version)
+        Ok(())
     }
 }

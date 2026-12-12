@@ -5,7 +5,8 @@ use uuid::Uuid;
 macro_rules! opaque_id {
     ($name:ident, $prefix:literal, $doc:literal) => {
         #[doc = $doc]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub struct $name(Uuid);
 
         impl fmt::Display for $name {
@@ -69,6 +70,16 @@ impl FromStr for TaskId {
 
     fn from_str(value: &str) -> Result<Self, Error> {
         parse(value, "task_").map(Self).ok_or(Error::InvalidTaskId)
+    }
+}
+
+impl FromStr for ActorId {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Error> {
+        parse(value, "actor_")
+            .map(Self)
+            .ok_or(Error::InvalidActorId)
     }
 }
 

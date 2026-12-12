@@ -1,5 +1,5 @@
-//! Track work in an isolated, synchronous in-memory workspace.
-//! No database, background worker, or async runtime is required.
+//! Track work in memory or use the optional `sqlite` feature for durable workspaces.
+//! The default memory API requires no database, background worker, or async runtime.
 //!
 //! ```
 //! use operis::{Operis, TaskStatus};
@@ -15,14 +15,20 @@
 
 mod error;
 mod id;
+mod page;
 mod relations;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 mod store;
 mod task;
 
 pub use error::Error;
 pub use id::{ActorId, CommandId, TaskId};
+pub use page::{Cursor, Page};
 pub use relations::{Blockers, ExternalRef, Relation, RelationKind};
-use store::{Caller, Store};
+#[cfg(feature = "sqlite")]
+pub use sqlite::{Sqlite, SqliteSession};
+use store::{Caller, Storage, Store};
 pub use task::{Basis, Change, Command, HistoryEntry, Input, Task, TaskStatus, TaskVersion};
 
 /// Host-managed task access. Neither level authorizes external effects.
@@ -49,9 +55,9 @@ pub struct Session<'a> {
 impl Operis {
     /// Start an empty workspace with an automatically registered local actor.
     pub fn memory() -> Self {
-        let mut store = Store::default();
+        let store = Store::new();
         let caller = Caller {
-            actor: store.register(),
+            actor: store.workspace,
             agent: None,
         };
         Self { caller, store }
@@ -108,6 +114,11 @@ macro_rules! work_api {
         /// Iterate over visible tasks in unspecified order.
         pub fn list(&self) -> impl Iterator<Item = &Task> {
             self.store.list(self.caller)
+        }
+
+        /// Page visible tasks by goal and then ID. Use the returned cursor only in this scope.
+        pub fn page(&self, limit: usize, after: Option<&Cursor>) -> Result<Page, Error> {
+            self.store.page(self.caller, limit, after)
         }
 
         /// Read confirmed changes in increasing revision order.

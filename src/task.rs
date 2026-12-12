@@ -3,6 +3,7 @@ use std::time::SystemTime;
 
 /// An observed task revision, also the minimal receipt for a committed change.
 /// A receipt does not imply the task is still at this revision.
+#[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskVersion {
     pub id: TaskId,
@@ -11,6 +12,7 @@ pub struct TaskVersion {
 
 /// The state of the work itself, independent of any executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum TaskStatus {
     Open,
@@ -37,6 +39,7 @@ pub struct Basis {
 
 /// Current work as observed through [`crate::Operis::get`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct Task {
     pub version: TaskVersion,
@@ -54,6 +57,7 @@ pub struct Task {
 
 /// A history entry never carries a linked task ID or an external reference payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Change {
     Created,
@@ -71,6 +75,7 @@ pub enum Change {
 
 /// A committed fact, ordered by revision rather than wall clock time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct HistoryEntry {
     pub revision: u64,

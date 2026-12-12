@@ -5,9 +5,23 @@ edition = "2024"
 description = "A Rust SDK for tracking and coordinating work across people, software, and AI agents."
 license = "Apache-2.0"
 
+[features]
+sqlite = ["dep:tokio-rusqlite", "dep:serde", "dep:serde_json", "uuid/serde"]
+
 [dependencies]
+tokio-rusqlite = { version = "0.10", features = ["bundled"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 blake3 = { version = "1", features = ["pure"] }
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+futures-lite = "2"
+tempfile = "3"
+
+[[example]]
+name = "persistent_task"
+required-features = ["sqlite"]
 
 [workspace]
 resolver = "3"

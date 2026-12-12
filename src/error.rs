@@ -6,6 +6,15 @@ use std::fmt;
 #[non_exhaustive]
 pub enum Error {
     InvalidTaskId,
+    InvalidActorId,
+    InvalidCursor,
+    InvalidPageSize,
+    /// The storage operation failed before commit.
+    Storage,
+    /// The commit could not be confirmed. Reconcile using the same command ID.
+    OutcomeUnknown,
+    /// The file or stored data does not match the supported format.
+    InvalidStore,
     InvalidCommandId,
     EmptyGoal,
     UnchangedGoal,
@@ -39,6 +48,12 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidTaskId => f.write_str("invalid task ID"),
+            Self::InvalidActorId => f.write_str("invalid actor ID"),
+            Self::InvalidCursor => f.write_str("cursor does not match this scope"),
+            Self::InvalidPageSize => f.write_str("page size must be between 1 and 100"),
+            Self::Storage => f.write_str("storage operation failed"),
+            Self::OutcomeUnknown => f.write_str("commit not confirmed; check the original request"),
+            Self::InvalidStore => f.write_str("invalid or unsupported workspace data"),
             Self::InvalidCommandId => f.write_str("invalid command ID"),
             Self::EmptyGoal => f.write_str("goal must not be blank"),
             Self::UnchangedGoal => f.write_str("goal has not changed"),

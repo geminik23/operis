@@ -2,7 +2,7 @@
 
 A Rust SDK for tracking and coordinating work across people, software, and AI agents.
 
-**Status:** Early development. This checkout supports synchronous tasks, scoped handoffs, and work relationships in memory. The API is experimental.
+**Status:** Early development. This checkout supports manual tasks, scoped handoffs and relationships in memory or in an optional SQLite file. The API and storage format are experimental.
 
 ## Work continues beyond a single execution
 
@@ -85,6 +85,12 @@ To compare inputs across a handoff, capture `task.basis(Input::Goal)` or `task.b
 
 `ExternalRef::new(source, key)` preserves two nonblank opaque strings. Use `execute(Command::Attach(version, &reference))` or `Command::Detach` to manage `task.references`. These identifiers are visible to task readers; do not embed secrets. References do not fetch data, grant access, or change the goal basis.
 
+## Page through visible tasks
+
+Use `work.page(20, None)?` in memory or `session.page(20, None).await?` with SQLite. `Page` contains owned `items`, `total` before pagination, and an optional `next` cursor. Pass `page.next.as_ref()` only when `next` is present. A limit outside 1 to 100 is rejected. Visibility is applied before counting, ordering by goal then task ID, and limiting. Each call reads a fresh view: permissions are rechecked and concurrent edits may move items between pages. Restart from the first page for a fresh traversal.
+
+A cursor is opaque and bound to the workspace, principal and intermediary. It is not a credential, a serialized token or a frozen snapshot. Keep cursors in the host; do not hand them to another caller.
+
 ## Retrying a change
 
 Convenience calls express fresh intent. To retry a particular change, keep a `CommandId` **before** submitting it and reuse the same input, including the original `TaskVersion` for edits.
@@ -107,7 +113,42 @@ fn main() -> Result<(), Error> {
 
 An exact retry by the same principal and intermediary with current read access returns the originally committed version, not a historical task body or the latest state. Command IDs are workspace-wide. Changing the caller or input (including the assignment, related task, reference, revision or trimmed goal) conflicts with a committed key. Access checks may reject a request before comparing inputs. A rejected command does not reserve its key. Keep the displayed task and command ID strings intact when passing them to another part of the application.
 
-**Lifetime:** Each `Operis::memory()` creates a new local actor and an empty workspace. Tasks, history, and explicit command receipts grow with accepted changes and are lost when the workspace is dropped. IDs are not credentials. Reusing an ID in another workspace or after restart does not restore or deduplicate anything. There is no persistence, deletion, identity provider, external execution, scheduling, or background processing yet.
+**Memory lifetime:** Each `Operis::memory()` creates a new local actor and an empty workspace. Tasks, history, and explicit command receipts grow with accepted changes and are lost when the workspace is dropped. Reusing an ID in a new workspace does not restore or deduplicate anything.
+
+## Persist work with SQLite
+
+Enable the optional `sqlite` feature on `operis`. Run `cargo run --locked --features sqlite --example persistent_task` for a temporary-file example. The bundled SQLite build needs a C compiler. The default library does not include the DB driver. No database server or global Tokio runtime is required. The example uses a development-only executor. In an async application, await the methods directly on the host's executor.
+
+```rust
+fn main() -> Result<(), operis::Error> {
+    use operis::{Command, CommandId, Sqlite};
+    let dir = tempfile::tempdir().unwrap();
+    futures_lite::future::block_on(async {
+        let file = dir.path().join("work.db");
+        let key = CommandId::new();
+        let create = Command::Create("Verify totals");
+        let db = Sqlite::open(&file).await?;
+        let initial = db.local().submit(key, create).await?;
+        db.close().await?;
+
+        let db = Sqlite::open(&file).await?;
+        let work = db.local();
+        assert_eq!(work.submit(key, create).await?, initial);
+        let latest = work.get(initial.id).await?;
+        work.submit(CommandId::new(), Command::Complete(latest.version)).await?;
+        db.close().await
+    })
+}
+
+```
+
+- Supply an application-owned file path in an existing directory. An empty file initializes a workspace. Reopening the same file restores the local actor, registered participants, permissions, tasks, history, links and receipts. Protect the file like application data: a process with direct file access is outside the session boundary. This is not encryption or a backup/import facility. Other application files and unknown format versions are rejected; no automatic conversion is provided.
+- `db.local()` selects the original local actor. The host can also await `register_actor`, `set_access`, `session` and `via_agent`. Persist the displayed actor ID with the host's authenticated mapping and parse it as `ActorId` when reconnecting. An ID by itself never authenticates a caller.
+- `SqliteSession` returns owned results from `get`, `history`, `relations`, `blockers` and `page`. Use `submit` with an explicit key for every durable task command. Retain the key and input before submitting, including across host restarts. A receipt records a fingerprint and the committed task version, not the old goal body. There is no automatic expiry or deletion. Plan for file growth.
+- A dedicated thread per open connection handles SQLite I/O. Writers reserve the transaction before checking access, retries or revisions. Task changes, history, initial access and the receipt commit together. Independent connections coordinate through SQLite. A busy writer may cause `Error::Storage` before commit after a five-second lock wait. `Error::InvalidStore` indicates unsupported or inconsistent data. Do not discard the original file.
+- If a task submission returns `Error::OutcomeUnknown`, or its future is dropped after dispatch, the change may have committed. Retry the **same** `CommandId` and input with current read access; never assume it failed or generate a replacement key. Host administration calls have no command receipts. `close` closes that connection and its sessions. Other connections are independent.
+
+There is no identity provider, external execution, scheduling or automatic task processing yet.
 
 ## Longer-term design goals
 
