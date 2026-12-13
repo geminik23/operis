@@ -297,6 +297,95 @@ fn schedule_format_is_opted_in_only_on_first_successful_write() -> Result<(), Er
 }
 
 #[test]
+fn both_orders_of_local_acceptance_and_scheduling_restore_format_eight() -> Result<(), Error> {
+    use operis::{Claim, ClaimMode, Outcome, RequestState};
+    for scheduled_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("local.db");
+        block_on(async {
+            let db = Sqlite::create(&file).await?;
+            let s = db.local();
+            let t = submit(s, Command::Create("Inspect")).await?;
+            let (version, request) = if scheduled_first {
+                let spec = ScheduledRequest {
+                    operation: "inspect".into(),
+                    executor: s.actor(),
+                    input: Input::Goal,
+                    materials: vec![],
+                };
+                let g = submit(
+                    s,
+                    Command::Policy(t, &grant(s, Permission::Schedule(spec.clone()))),
+                )
+                .await?;
+                let rule = submit(
+                    s,
+                    Command::Schedule(
+                        g,
+                        &add(Action::Request {
+                            grant: GrantId(g),
+                            request: spec,
+                        }),
+                    ),
+                )
+                .await?;
+                let occurrence = submit(s, Command::Schedule(rule, &deliver(rule, "1"))).await?;
+                (occurrence, RequestId(occurrence))
+            } else {
+                let v = submit(
+                    s,
+                    Command::Execution(
+                        t,
+                        &Execution::Request {
+                            operation: "inspect".into(),
+                            executor: s.actor(),
+                            input: Input::Goal,
+                            materials: vec![],
+                        },
+                    ),
+                )
+                .await?;
+                (v, RequestId(v))
+            };
+            assert_eq!(s.candidates(version).await?[0].state, RequestState::Ready);
+            let Claim::Acquired(run) = s
+                .claim(CommandId::new(), version, request, ClaimMode::Local)
+                .await?
+            else {
+                panic!()
+            };
+            let current = if scheduled_first {
+                run.0
+            } else {
+                submit(s, Command::Schedule(run.0, &add(Action::Review))).await?
+            };
+            db.close().await?;
+            assert_eq!(
+                Connection::open(&file)
+                    .unwrap()
+                    .query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
+                    .unwrap(),
+                8
+            );
+            let db = Sqlite::open(&file).await?;
+            let s = db.local();
+            assert_eq!(
+                s.candidates(current).await?[0].state,
+                RequestState::Active(run)
+            );
+            assert_eq!(s.schedules(t.id).await?.entries().len(), 1);
+            submit(
+                s,
+                Command::Execution(current, &Execution::Report(run, Outcome::Failed)),
+            )
+            .await?;
+            db.close().await
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn restart_coalesces_a_long_backlog_without_dispatching_a_write() -> Result<(), Error> {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("work.db");

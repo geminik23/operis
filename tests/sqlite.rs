@@ -412,25 +412,27 @@ fn inconsistent_task_identity_cannot_redirect_a_write() -> Result<(), Error> {
 #[test]
 fn a_sqlite_only_handle_refuses_schedule_format_even_after_open() -> Result<(), Error> {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("work.db");
     block_on(async {
-        let db = Sqlite::create(&file).await?;
-        Connection::open(&file)
-            .unwrap()
-            .execute_batch("PRAGMA user_version=6;")
-            .unwrap();
-        assert_eq!(db.local().page(1, None).await, Err(Error::InvalidStore));
-        assert_eq!(
-            db.local()
-                .submit(CommandId::new(), Command::Create("No write"))
-                .await,
-            Err(Error::InvalidStore)
-        );
-        db.close().await?;
-        assert!(matches!(
-            Sqlite::open(&file).await,
-            Err(Error::InvalidStore)
-        ));
+        for version in [6, 8] {
+            let file = dir.path().join(format!("work-{version}.db"));
+            let db = Sqlite::create(&file).await?;
+            Connection::open(&file)
+                .unwrap()
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+            assert_eq!(db.local().page(1, None).await, Err(Error::InvalidStore));
+            assert_eq!(
+                db.local()
+                    .submit(CommandId::new(), Command::Create("No write"))
+                    .await,
+                Err(Error::InvalidStore)
+            );
+            db.close().await?;
+            assert!(matches!(
+                Sqlite::open(&file).await,
+                Err(Error::InvalidStore)
+            ));
+        }
         Ok(())
     })
 }

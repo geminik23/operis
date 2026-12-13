@@ -339,6 +339,12 @@ fn scheduled_claim_rechecks_grant_and_never_closes_a_recurring_task() -> Result<
     assert_eq!(work.get(t.id)?.status, TaskStatus::Open);
     let v = work.execute(Command::Schedule(v, &tick(a, "2026-01-03T09:00:00Z")))?;
     let old = Execution::Claim(RequestId(v));
+    let observed = v;
+    let before = work.schedules(t.id)?;
+    let history = work.history(t.id)?.to_vec();
+    assert_eq!(work.candidates(v)?[1].state, operis::RequestState::Ready);
+    assert_eq!(work.history(t.id)?, history);
+    assert_eq!(work.schedules(t.id)?, before);
     let v = work.execute(Command::Schedule(
         v,
         &Schedule::Replace {
@@ -348,13 +354,33 @@ fn scheduled_claim_rechecks_grant_and_never_closes_a_recurring_task() -> Result<
         },
     ))?;
     assert_eq!(
+        work.claim(
+            CommandId::new(),
+            observed,
+            RequestId(observed),
+            operis::ClaimMode::Local
+        ),
+        Err(Error::StaleRevision {
+            current: v.revision
+        })
+    );
+    assert_eq!(
         work.execute(Command::Execution(v, &old)),
         Err(Error::ScheduleChanged)
     );
+    assert_eq!(
+        work.candidates(v)?[1].state,
+        operis::RequestState::Unavailable(Error::ScheduleChanged)
+    );
     let v = work.execute(Command::Schedule(v, &tick(a, "2026-01-04T09:00:00Z")))?;
     let pending = Execution::Claim(RequestId(v));
+    assert_eq!(work.candidates(v)?[2].state, operis::RequestState::Ready);
     let revoked = work.execute(Command::Policy(v, &Policy::Revoke(GrantId(g))))?;
     let again = work.execute(Command::Policy(revoked, &Policy::Grant(grant)))?;
+    assert_eq!(
+        work.candidates(again)?[2].state,
+        operis::RequestState::Unavailable(Error::PermissionDenied)
+    );
     assert_eq!(
         work.execute(Command::Execution(again, &pending)),
         Err(Error::PermissionDenied)

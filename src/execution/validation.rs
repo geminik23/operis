@@ -3,6 +3,7 @@ impl Executions {
     pub(crate) fn validate(
         &self,
         trail: &crate::sqlite::validation::Trail<'_>,
+        supports_local: bool,
     ) -> Result<(), Error> {
         use crate::{TaskStatus, sqlite::validation::require};
         use std::collections::{HashMap, HashSet};
@@ -56,7 +57,7 @@ impl Executions {
                     detached.insert(hash, event.revision);
                     continue;
                 }
-                Change::Claimed(id) => {
+                Change::Claimed(id) | Change::ClaimedLocal(id) => {
                     let r = known.get(&id.0.revision).ok_or(Error::InvalidStore)?;
                     let run = runs.next().ok_or(Error::InvalidStore)?;
                     require(
@@ -70,7 +71,17 @@ impl Executions {
                     )?;
                     active = Some(run);
                     connected = false;
-                    Execution::Claim(id)
+                    if matches!(event.change, Change::ClaimedLocal(_)) {
+                        require(
+                            supports_local
+                                && run.mode == ClaimMode::Local
+                                && run.external.is_none(),
+                        )?;
+                        Execution::ClaimLocal(id)
+                    } else {
+                        require(run.mode == ClaimMode::External)?;
+                        Execution::Claim(id)
+                    }
                 }
                 Change::Connected(id) => {
                     let run = active.ok_or(Error::InvalidStore)?;
@@ -93,7 +104,7 @@ impl Executions {
                             && run.owner == event.actor
                             && !run.cancelled
                             && connected == run.external.is_some()
-                            && connected != matches!(outcome, Outcome::NotDelivered),
+                            && run.accepted() != matches!(outcome, Outcome::NotDelivered),
                     )?;
                     if let Outcome::Succeeded {
                         artifact, evidence, ..
@@ -120,8 +131,8 @@ impl Executions {
                     cancelled.insert(id.0.revision);
                     if let Some(run) = active.filter(|run| run.request == id) {
                         require(
-                            connected
-                                && run.external.is_some()
+                            run.accepted()
+                                && connected == run.external.is_some()
                                 && run.cancelled
                                 && run.outcome.is_none(),
                         )?;

@@ -43,6 +43,8 @@ pub enum Error {
     #[cfg(feature = "schedule")]
     DuplicateOccurrence,
     ActiveRun,
+    /// The generic submission already committed this claim. Inspect the run, never dispatch again.
+    ClaimReplayed(crate::RunId),
     NotOwner,
     InvalidExecution,
     ExternalIdConflict,
@@ -99,6 +101,9 @@ impl fmt::Display for Error {
             #[cfg(feature = "schedule")]
             Self::DuplicateOccurrence => f.write_str("occurrence already recorded"),
             Self::ActiveRun => f.write_str("resolve the active attempt first"),
+            Self::ClaimReplayed(_) => {
+                f.write_str("claim already committed; inspect the original run")
+            }
             Self::NotOwner => f.write_str("not authorized for this execution"),
             Self::InvalidExecution => f.write_str("invalid execution input or transition"),
             Self::ExternalIdConflict => f.write_str("external execution is already bound"),

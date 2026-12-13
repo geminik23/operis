@@ -523,13 +523,13 @@ pub(crate) fn stage(
 }
 
 pub(crate) fn check_claim(
-    store: &impl Storage,
+    book: &ScheduleBook,
+    ledger: &crate::policy::Ledger,
     task: &Task,
     request: &Request,
     id: OccurrenceId,
     now: SystemTime,
 ) -> Result<(), Error> {
-    let book = store.schedule_book(task.version.id)?;
     book.check_current(id)?;
     let occurrence = book.occurrence(id)?;
     let Action::Request {
@@ -547,7 +547,7 @@ pub(crate) fn check_claim(
     {
         return Err(Error::InvalidStore);
     }
-    store.ledger(task.version.id)?.check_schedule_grant(
+    ledger.check_schedule_grant(
         *grant,
         Caller {
             actor: request.requester,

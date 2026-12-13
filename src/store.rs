@@ -1,7 +1,8 @@
 use crate::{
-    Access, ActorId, Blockers, Change, Command, CommandId, Cursor, Disclosure, Error, Execution,
-    Executions, ExternalRef, HistoryEntry, Output, Page, Policy, Proposal, Relation, Review, Task,
-    TaskId, TaskStatus, TaskVersion,
+    Access, ActorId, Blockers, Candidate, Change, Claim, ClaimMode, Command, CommandId, Cursor,
+    Disclosure, Error, Execution, Executions, ExternalRef, HistoryEntry, Outcome, Output, Page,
+    Policy, Proposal, Relation, Request, RequestId, RequestState, Review, Run, RunId, Task, TaskId,
+    TaskStatus, TaskVersion,
     policy::{Ledger, ReviewContext},
 };
 use std::{
@@ -85,6 +86,108 @@ pub(crate) struct Updates {
     pub ledger: Option<Ledger>,
     #[cfg(feature = "schedule")]
     pub schedules: Option<crate::schedule::ScheduleBook>,
+}
+
+// One read view per inspection or claim. Do not fetch previous outputs, grants or prerequisites per request.
+struct ClaimChecks<'a, S> {
+    store: &'a S,
+    task: &'a Task,
+    links: &'a [Relation],
+    active: Option<&'a Run>,
+    succeeded: HashSet<u64>,
+    prerequisites: Option<bool>,
+    #[cfg(feature = "schedule")]
+    schedule: Option<(crate::schedule::ScheduleBook, Ledger)>,
+    #[cfg(feature = "schedule")]
+    now: SystemTime,
+}
+
+impl<'a, S: Storage> ClaimChecks<'a, S> {
+    fn new(
+        store: &'a S,
+        task: &'a Task,
+        links: &'a [Relation],
+        log: &'a Executions,
+        _now: SystemTime,
+    ) -> Self {
+        Self {
+            store,
+            task,
+            links,
+            active: log.active(),
+            succeeded: log
+                .runs()
+                .iter()
+                .filter(|r| matches!(r.outcome, Some(Outcome::Succeeded { .. })))
+                .map(|r| r.request.0.revision)
+                .collect(),
+            prerequisites: None,
+            #[cfg(feature = "schedule")]
+            schedule: None,
+            #[cfg(feature = "schedule")]
+            now: _now,
+        }
+    }
+    fn state(&mut self, r: &Request) -> Result<RequestState, Error> {
+        use RequestState::*;
+        if r.cancelled {
+            return Ok(Cancelled);
+        }
+        if self.succeeded.contains(&r.id.0.revision) {
+            return Ok(Succeeded);
+        }
+        if let Some(run) = self.active {
+            return Ok(if run.request != r.id {
+                Unavailable(Error::ActiveRun)
+            } else if run.accepted() {
+                Active(run.id)
+            } else {
+                Unconfirmed(run.id)
+            });
+        }
+        if let Err(e) = self.task.check_open() {
+            return Ok(Unavailable(e));
+        }
+        let id = self.task.version.id;
+        if self.store.access(id, r.requester)? != Some(Access::Edit) {
+            return Ok(Unavailable(Error::NotOwner));
+        }
+        #[cfg(feature = "schedule")]
+        if let Some(occurrence) = r.occurrence {
+            if self.schedule.is_none() {
+                self.schedule = Some((self.store.schedule_book(id)?, self.store.ledger(id)?));
+            }
+            let (book, ledger) = self.schedule.as_ref().ok_or(Error::InvalidStore)?;
+            match crate::schedule::check_claim(book, ledger, self.task, r, occurrence, self.now) {
+                Ok(()) => (),
+                Err(
+                    e @ (Error::ScheduleInactive
+                    | Error::ScheduleChanged
+                    | Error::PermissionDenied
+                    | Error::OutdatedInput),
+                ) => return Ok(Unavailable(e)),
+                Err(e) => return Err(e),
+            }
+        }
+        if !r.current(self.task) {
+            return Ok(Unavailable(Error::OutdatedInput));
+        }
+        if self.prerequisites.is_none() {
+            let mut complete = true;
+            for link in self.links {
+                if !link.child() && self.store.task(link.target)?.status != TaskStatus::Completed {
+                    complete = false;
+                    break;
+                }
+            }
+            self.prerequisites = Some(complete);
+        }
+        Ok(if self.prerequisites == Some(true) {
+            Ready
+        } else {
+            Unavailable(Error::Blocked)
+        })
+    }
 }
 
 // Each operation sees one consistent view. A writer owns it through receipt publication.
@@ -286,6 +389,55 @@ pub(crate) trait Storage: Sized {
         Ok(())
     }
 
+    fn candidates(&self, caller: Caller, version: TaskVersion) -> Result<Vec<Candidate>, Error> {
+        let access = self.permission(caller, version.id)?;
+        if caller.agent.is_some() {
+            return Err(Error::PermissionDenied);
+        }
+        if access != Access::Edit {
+            return Err(Error::ReadOnly);
+        }
+        let task = self.task(version.id)?;
+        if task.version != version {
+            return Err(Error::StaleRevision {
+                current: task.version.revision,
+            });
+        }
+        let log = self.execution_log(version.id)?;
+        let links = self.links(version.id)?;
+        let mut checks = ClaimChecks::new(self, &task, &links, &log, SystemTime::now());
+        log.requests()
+            .iter()
+            .filter(|r| r.executor == caller.actor)
+            .map(|r| {
+                Ok(Candidate {
+                    request: r.id,
+                    operation: r.operation.clone(),
+                    state: checks.state(r)?,
+                })
+            })
+            .collect()
+    }
+
+    fn claim(
+        &mut self,
+        caller: Caller,
+        key: CommandId,
+        v: TaskVersion,
+        request: RequestId,
+        mode: ClaimMode,
+    ) -> Result<Claim, Error> {
+        let action = match mode {
+            ClaimMode::Local => Execution::ClaimLocal(request),
+            ClaimMode::External => Execution::Claim(request),
+        };
+        match self.submit(caller, Some(key), Command::Execution(v, &action)) {
+            Ok(v) => Ok(Claim::Acquired(RunId(v))),
+            Err(Error::ClaimReplayed(run)) => Ok(Claim::Replayed(run)),
+            Err(e) => Err(e),
+        }
+    }
+
     fn submit(
         &mut self,
         caller: Caller,
@@ -332,6 +484,9 @@ pub(crate) trait Storage: Sized {
             }
             // A historical receipt is never another dispatch or another release of data.
             return match command {
+                Command::Execution(_, Execution::Claim(_) | Execution::ClaimLocal(_)) => {
+                    Err(Error::ClaimReplayed(RunId(version)))
+                }
                 Command::Policy(_, Policy::Begin { .. }) => Err(Error::ReconciliationRequired),
                 Command::Policy(_, Policy::Disclose(_)) => Err(Error::PermissionDenied),
                 _ => Ok((version, None)),
@@ -414,24 +569,20 @@ pub(crate) trait Storage: Sized {
                                 return Err(Error::NotOwner);
                             }
                         }
-                        Execution::Claim(request) => {
+                        Execution::Claim(request) | Execution::ClaimLocal(request) => {
                             let request = log.request(*request)?;
-                            let requester = request.requester;
-                            #[cfg(feature = "schedule")]
-                            if let Some(occurrence) = request.occurrence {
-                                crate::schedule::check_claim(
-                                    self, &task, request, occurrence, now,
-                                )?;
-                            }
-                            if self.access(id, requester)? != Some(Access::Edit) {
+                            if request.executor != caller.actor {
                                 return Err(Error::NotOwner);
                             }
-                            for link in &links {
-                                if !link.child()
-                                    && self.task(link.target)?.status != TaskStatus::Completed
-                                {
-                                    return Err(Error::Blocked);
+                            match ClaimChecks::new(self, &task, &links, &log, now).state(request)? {
+                                RequestState::Ready => (),
+                                RequestState::Active(_) | RequestState::Unconfirmed(_) => {
+                                    return Err(Error::ActiveRun);
                                 }
+                                RequestState::Succeeded | RequestState::Cancelled => {
+                                    return Err(Error::InvalidExecution);
+                                }
+                                RequestState::Unavailable(e) => return Err(e),
                             }
                         }
                         #[cfg(feature = "schedule")]

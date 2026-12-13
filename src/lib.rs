@@ -27,7 +27,10 @@ mod store;
 mod task;
 
 pub use error::Error;
-pub use execution::{Execution, Executions, Outcome, Output, Request, RequestId, Run, RunId};
+pub use execution::{
+    Candidate, Claim, ClaimMode, Execution, Executions, Outcome, Output, Request, RequestId,
+    RequestState, Run, RunId,
+};
 pub use id::{ActorId, CommandId, TaskId};
 pub use page::{Cursor, Page};
 pub use policy::{
@@ -146,6 +149,22 @@ macro_rules! work_api {
             self.store.executions(self.caller, id)
         }
 
+        /// Inspect this direct executor's requests at the observed revision, including blocked ones.
+        pub fn candidates(&self, version: TaskVersion) -> Result<Vec<Candidate>, Error> {
+            self.store.candidates(self.caller, version)
+        }
+
+        /// Reserve once. Only `Claim::Acquired` permits starting work; a replay is historical.
+        pub fn claim(
+            &mut self,
+            key: CommandId,
+            version: TaskVersion,
+            request: RequestId,
+            mode: ClaimMode,
+        ) -> Result<Claim, Error> {
+            self.store.claim(self.caller, key, version, request, mode)
+        }
+
         /// Validate a proposal against current permissions without recording it or consuming a grant.
         pub fn preview(&self, version: TaskVersion, proposal: &Proposal) -> Result<(), Error> {
             self.store.preview(self.caller, version, proposal)
@@ -240,6 +259,7 @@ macro_rules! work_api {
 
         /// Submit a change with a caller-held retry key. Rejected calls do not reserve the key.
         /// A matching caller with current read access can recover the original receipt until the workspace is dropped.
+        /// Replaying a claim returns `Error::ClaimReplayed`; prefer `claim` for explicit outcomes.
         /// Replaying a dispatch reservation requires reconciliation instead of returning permission to send again.
         pub fn submit(
             &mut self,

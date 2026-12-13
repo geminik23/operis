@@ -320,7 +320,8 @@ fn acyclic(graph: &Graph, follow: fn(Relation) -> bool) -> Result<(), Error> {
 }
 
 pub(super) fn workspace(tx: &Transaction<'_>, local: ActorId) -> Result<(), Error> {
-    let scheduled = check_format(tx)? == 6;
+    let format = check_format(tx)?;
+    let scheduled = matches!(format, 6 | 8);
     structure(tx, scheduled)?;
     let mut actors = HashSet::new();
     let mut stmt = tx.prepare("SELECT id FROM actors").map_err(invalid)?;
@@ -351,7 +352,7 @@ pub(super) fn workspace(tx: &Transaction<'_>, local: ActorId) -> Result<(), Erro
         let (trail, links) = history(tx, &task, &actors)?;
         let log = tx.execution_log(id)?;
         let ledger = tx.ledger(id)?;
-        log.validate(&trail)?;
+        log.validate(&trail, format >= 7)?;
         #[cfg(feature = "schedule")]
         let book = tx.schedule_book(id)?;
         #[cfg(feature = "schedule")]

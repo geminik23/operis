@@ -83,6 +83,7 @@ pub enum Change {
     EvidencePolicyChanged,
     ExecutionRequested,
     Claimed(RequestId),
+    ClaimedLocal(RequestId),
     Connected(RunId),
     Reported(RunId),
     RequestCancelled(RequestId),
@@ -254,6 +255,10 @@ impl Task {
                 current: self.version.revision,
             });
         }
+        self.check_open()
+    }
+
+    pub(crate) fn check_open(&self) -> Result<(), Error> {
         if matches!(self.status, TaskStatus::Completed | TaskStatus::Cancelled) {
             return Err(Error::Closed(self.status));
         }

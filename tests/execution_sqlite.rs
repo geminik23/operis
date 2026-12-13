@@ -140,8 +140,8 @@ fn reconnect_after_each_dispatch_boundary_without_a_second_delivery() -> Result<
         assert_eq!(
             session
                 .submit(claim_key, Command::Execution(failed, &claim))
-                .await?,
-            second
+                .await,
+            Err(Error::ClaimReplayed(RunId(second)))
         );
         let unknown = session.executions(t.id).await?;
         let active = unknown.active().unwrap();

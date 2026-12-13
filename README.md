@@ -85,12 +85,12 @@ To compare inputs across a handoff, capture `task.basis(Input::Goal)` or `task.b
 
 `ExternalRef::new(source, key)` preserves two nonblank opaque strings. Use `execute(Command::Attach(version, &reference))` or `Command::Detach` to manage `task.references`. These identifiers are visible to task readers; do not embed secrets. References do not fetch data, grant access, or change the goal basis.
 
-## Delegate read-only work to an existing program
+## Process read-only work locally or with an existing program
 
-Operis records the delegation; **the host runs the program**. No operation here sends data to a service, executes a command string or authorizes external writes. Use trusted, non-mutating programs only. `operation` is the host's descriptive name for the work, not a script. Run `cargo run --locked --example delegated_work` for the two-participant example.
+Operis records the delegation; **the host runs the program**. No operation here sends data to a service, executes a command string or authorizes external writes. Use trusted, non-mutating programs only. `operation` is the host's descriptive name for the work, not a script. Run `cargo run --locked --example delegated_work` to compare one local invocation with a simulated external queue. The host chooses its own order, clock, stop policy and retry budget.
 
 ```rust
-use operis::{Command, CommandId, Execution, ExternalRef, Input, Operis, Outcome, Output, RequestId, RunId};
+use operis::{Claim, ClaimMode, Command, CommandId, Execution, Input, Operis, Outcome, Output, RequestState};
 
 fn main() -> Result<(), operis::Error> {
     let mut work = Operis::memory();
@@ -102,16 +102,17 @@ fn main() -> Result<(), operis::Error> {
         materials: vec![],
     };
     let requested = work.execute(Command::Execution(task, &request))?;
-    let claim = Execution::Claim(RequestId(requested));
-    let claim_key = CommandId::new();
-    let claimed = work.submit(claim_key, Command::Execution(requested, &claim))?;
-    let run = RunId(claimed);
-    let id = ExternalRef::new("counter", &run.to_string())?;
-    let accepted = work.execute(Command::Execution(claimed, &Execution::Connect(run, id)))?;
-    let outcome = Outcome::Succeeded {
-        output: Some(Output::Count(2)), artifact: None, evidence: None,
+    let candidate = work.candidates(requested)?.remove(0);
+    assert_eq!(candidate.state, RequestState::Ready);
+    let key = CommandId::new();
+    let Claim::Acquired(run) = work.claim(key, requested, candidate.request, ClaimMode::Local)? else {
+        return Ok(()); // A replay is never a new invocation.
     };
-    let reported = work.execute(Command::Execution(accepted, &Execution::Report(run, outcome)))?;
+    let count = ["intro", "results"].len() as u64;
+    let outcome = Outcome::Succeeded {
+        output: Some(Output::Count(count)), artifact: None, evidence: None,
+    };
+    let reported = work.execute(Command::Execution(run.0, &Execution::Report(run, outcome)))?;
     assert!(work.executions(task.id)?.is_current(run)?);
     // A separate decision after review, not a side effect of reporting success.
     work.execute(Command::Execution(reported, &Execution::Accept(run)))?;
@@ -121,11 +122,16 @@ fn main() -> Result<(), operis::Error> {
 
 Use the same `Command::Execution` actions with `SqliteSession::submit(...).await` to persist each step. Keep each logical command key and its original inputs before submitting. The version returned by `Request` identifies the delegation; the version returned by each `Claim` identifies one attempt. Use a fresh task version for each new change, not a stale claim receipt. `executions(id)` returns a scoped snapshot of requests, attempts, active ownership and results separately from task lists. Only store data suitable for all task readers, never credentials or raw diagnostics.
 
+`candidates(version)` lists the direct editor's own requests on that task, including terminal and unavailable requests, without returning previous outputs. `Ready` is a hint, not authority. Inspect `Unavailable(reason)` for a prerequisite, changed input, revoked permission or a different active request. `Active` is accepted but unfinished; `Unconfirmed` needs a delivery check. `Succeeded` and `Cancelled` are not candidates for another attempt. Read a fresh version after a stale revision. Polling does not consume grants, record occurrences or start jobs.
+
 ### Delivery and recovery
 
+- Persist the key, observed version, request and mode before calling `claim` on a durable session. Only a fresh `Claim::Acquired(run)` permits one invocation. `Claim::Replayed(run)` identifies the original attempt even after completion. Never dispatch from a cached response. **Breaking change:** a retry via generic `submit` of `Execution::Claim` or `Execution::ClaimLocal` returns `Error::ClaimReplayed(run)` instead of a second success. Use `SqliteSession::candidates(...).await` and `SqliteSession::claim(...).await` for typed inspection and acquisition.
+- `ClaimMode::Local` accepts responsibility atomically. Report directly without `Connect` or a fabricated ID. After interruption inspect the active run; acceptance does not prove the function ran. Report a verified result or explicitly cancel the request when appropriate. Do not infer failure or report `NotDelivered` for a local run.
+
 - A direct editor requests work from a designated editor. Only that executor can claim, connect and report. Intermediary sessions cannot submit execution actions. At claim time the requester must still have edit access, prerequisites must be complete and inputs current. Several requests may exist but only one run can be active per task.
-- After claim, use the `RunId` string as a correlation key **before** delivery. An active run without an external ID might already have been accepted. A replayed claim is not an instruction to dispatch again. Query the program by that key; if acceptance is unknown, keep the attempt open. Only report `NotDelivered` when the host has proof. A timeout, lost response or dropped future is not proof.
-- `Connect` binds a confirmed external source/key to one run across the workspace. Reconnect by reading the same run, not by claiming another. Report `Failed` or `Succeeded` only after connection. Failure or proven non-delivery permits an explicit new claim for the same request. A completed request cannot run again. An owner or requester can cancel a pending or connected request locally; cancellation does not stop an external program. Unknown delivery must be reconciled first.
+- With `ClaimMode::External`, use the `RunId` string as a correlation key **before** delivery. An external run without an ID might already have been accepted. A replayed claim is not an instruction to dispatch again. Query the program by that key; if acceptance is unknown, keep the attempt open. Only report `NotDelivered` when the host has proof. A timeout, lost response or dropped future is not proof.
+- `Connect` binds a confirmed external source/key to one run across the workspace. Reconnect by reading the same run, not by claiming another. For external attempts report `Failed` or `Succeeded` only after connection. Failure or proven non-delivery permits an explicit new claim for the same request. A completed request cannot run again. An owner or requester can cancel a pending or connected request locally; cancellation does not stop an external program. Unknown delivery must be reconciled first.
 - Success can have no value, a count, flag or text, with an independent optional artifact reference and evidence class. A result never automatically closes the task. `RequireEvidence(Some(class))` makes explicit acceptance of a matching current success mandatory. The host vouches for the evidence; Operis checks identity, class, input freshness and completion requirements, not the truth of the result.
 - `Input::Goal` survives a handoff. Use `Input::Assignee` for account-dependent work. Select attached references through `materials` and notify Operis with `MaterialChanged` when the host's data changes. Detaching a selected input also invalidates it. New goals, required links or evidence requirements invalidate old results without erasing them. `is_current` checks inputs, not success or authority. Acceptance checks again at commit time.
 
@@ -160,6 +166,10 @@ fn main() -> Result<(), operis::Error> {
 - A `Proposal` contains ordered, granted edits on one source task and optionally one effect. `preview` checks without saving or consuming. `Policy::Propose` records the proposer and a fingerprint, not the raw arguments. Keep the exact proposal in the host. One pending proposal per task is supported; a new proposal replaces the previous one. The creator submits `Policy::Approve` against the returned version with exactly the reviewed proposal. The batch, grant use, history and approval commit together. A changed source or linked target, reordered step or changed operation, contract, destination or bytes requires fresh review. Ordinary changes that become part of the task, such as its new goal, remain visible to task readers.
 - `disclose(key, version, &disclosure)` releases only the selected successful run's output to the host, not its artifact, external ID or evidence. A `Permission::Disclose` must match that run and the verified destination. The host must route the value only to that destination. Never send an entire task, history or execution log to a model. Direct task readers still see local execution details; local visibility is not permission to transmit them.
 - `review(id).reconciliation_required` tells any authorized task reader whether an unresolved effect on this task blocks completion. It reveals no destination, payload, count or other task ID. The scoped `effects` list can be empty even when this flag is true. Only the creator and relevant participants see the corresponding review details. A read is not a grant. Grant and policy changes advance the task revision. `Execution::Accept` completes work, **not** an external authorization.
+
+### Restricting tools
+
+Run `cargo run --locked --example restricted_host` for a status and suggestion allowlist. The host binds the principal, intermediary, task scope and retry key. `via_agent` alone is not a proposal-only interface: never accept arbitrary commands or forward a session to a model. Only release explicitly cleared fields. A suggestion without a grant stays a host draft. `Policy::Propose` records an authorized proposal, not its approval. If the same agent is also an executor, its questions, pause, resume or lost connection do not by themselves create a new run or establish a final result.
 
 ### Before and after a provider call
 
@@ -228,7 +238,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-An exact retry by the same principal and intermediary with current read access normally returns the originally committed version, not a historical task body or the latest state. Two exceptions prevent duplicate release: replaying `Begin` requires reconciliation and replaying `disclose` does not return the output again. Command IDs are workspace-wide. Changing the caller or input (including the assignment, related task, reference, revision or trimmed goal) conflicts with a committed key. Access checks may reject a request before comparing inputs. A rejected command does not reserve its key. Keep the displayed task and command ID strings intact when passing them to another part of the application.
+An exact retry by the same principal and intermediary with current read access normally returns the originally committed version, not a historical task body or the latest state. Claim retries identify the original attempt without granting a new invocation, replaying `Begin` requires reconciliation and replaying `disclose` does not return the output again. Command IDs are workspace-wide. Changing the caller or input (including the assignment, related task, reference, revision or trimmed goal) conflicts with a committed key. Access checks may reject a request before comparing inputs. A rejected command does not reserve its key. Keep the displayed task and command ID strings intact when passing them to another part of the application.
 
 **Memory lifetime:** Each `Operis::memory()` creates a new local actor and an empty workspace. Tasks, history, and explicit command receipts grow with accepted changes and are lost when the workspace is dropped. Reusing an ID in a new workspace does not restore or deduplicate anything.
 
@@ -270,13 +280,14 @@ Opening checks the schema, task history and receipts, relationships, execution o
 | File | Behavior |
 |---|---|
 | Format 5 | Normal SQLite workspace. Reading with scheduling enabled does not change the format. |
-| Format 6 | Requires `sqlite,schedule`. The first committed schedule or scheduled request grant enables it. SQLite-only handles refuse further use after another connection upgrades the file. |
+| Format 6 | Like 5 with schedules. The first committed schedule or scheduled request grant enables scheduling. |
+| Formats 7 and 8 | The first committed local claim upgrades 5 to 7 or 6 to 8. Adding scheduling to 7 selects 8. Formats 6 and 8 require `sqlite,schedule`, including on already-open handles. Older attempts without a mode remain external, never implicitly accepted locally. |
 | Experimental formats 1–4 | Only records with sufficient evidence can upgrade transactionally to 5 (1–3) or 6 (4). Older reviewed actions without grant/attempt links or rules without definition times cannot be reconstructed and are rejected, not reset. |
 | Unknown or inconsistent workspace | `InvalidStore`. Preserve the original; do not delete, repair automatically or retry as a new workspace. |
 
 Close older applications and back up important files before upgrading. Older builds cannot open upgraded files. Protect the file and host identity mapping. Checks compare retained facts and reproducible fingerprints; they cannot authenticate a file, reconstruct discarded inputs or protect against direct database edits. There is no encryption, automatic cleanup, physical deletion or backup/import API. Restoring an older copy can lose later receipts and sends. Reconcile externally before acting on it.
 - `db.local()` selects the original local actor. The host can also await `register_actor`, `set_access`, `session` and `via_agent`. Persist the displayed actor ID with the host's authenticated mapping and parse it as `ActorId` when reconnecting. An ID by itself never authenticates a caller.
-- `SqliteSession` returns owned results from `get`, `history`, `executions`, `relations`, `blockers` and `page`. Use `submit` with an explicit key for every durable task command. Retain the key and input before submitting, including across host restarts. A receipt records a fingerprint and the committed task version, not the old goal body. There is no automatic expiry or deletion. Plan for file growth.
+- `SqliteSession` returns owned results from `get`, `history`, `executions`, `candidates`, `relations`, `blockers` and `page`. Use an explicit key for every durable task command. Retain the key and input before submitting, including across host restarts. A receipt records a fingerprint and the committed task version, not the old goal body. There is no automatic expiry or deletion. Plan for file growth.
 - A dedicated thread per open connection handles SQLite I/O. Writers reserve the transaction before checking access, retries or revisions. Task changes, history, initial access and the receipt commit together. Independent connections coordinate through SQLite. A busy writer may cause `Error::Storage` before commit after a five-second lock wait. `Error::InvalidStore` indicates unsupported or inconsistent data. Do not discard the original file.
 - If a task submission returns `Error::OutcomeUnknown`, or its future is dropped after dispatch, the change may have committed. Retry the **same** `CommandId` and input with current read access; never assume it failed or generate a replacement key. Host administration calls have no command receipts. `close` closes that connection and its sessions. Other connections are independent.
 

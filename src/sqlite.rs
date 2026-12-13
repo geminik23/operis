@@ -88,8 +88,8 @@ fn initialize(conn: &mut rusqlite::Connection, create: bool) -> Result<ActorId, 
                 .map_err(storage)?;
             local
         }
-        (1330664019, 1..=6)
-            if !create && (!matches!(format, 4 | 6) || cfg!(feature = "schedule")) =>
+        (1330664019, 1..=8)
+            if !create && (!matches!(format, 4 | 6 | 8) || cfg!(feature = "schedule")) =>
         {
             let id: String = tx
                 .query_row(
@@ -125,7 +125,7 @@ fn check_format(tx: &Transaction<'_>) -> Result<i64, Error> {
     let version: i64 = tx
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(storage)?;
-    if version == 5 || (version == 6 && cfg!(feature = "schedule")) {
+    if matches!(version, 5 | 7) || (matches!(version, 6 | 8) && cfg!(feature = "schedule")) {
         Ok(version)
     } else {
         Err(Error::InvalidStore)
@@ -303,7 +303,27 @@ impl SqliteSession {
             .map_err(|_| Error::OutcomeUnknown)?
     }
 
+    /// Inspect this direct executor's requests at the observed revision without reserving them.
+    pub async fn candidates(&self, version: TaskVersion) -> Result<Vec<crate::Candidate>, Error> {
+        let caller = self.caller;
+        self.read(move |tx| tx.candidates(caller, version)).await
+    }
+
+    /// Keep the key before awaiting. Only `Claim::Acquired` permits one invocation.
+    pub async fn claim(
+        &self,
+        key: CommandId,
+        version: TaskVersion,
+        request: crate::RequestId,
+        mode: crate::ClaimMode,
+    ) -> Result<crate::Claim, Error> {
+        let caller = self.caller;
+        self.write(move |tx| tx.claim(caller, key, version, request, mode))
+            .await
+    }
+
     /// Submit one logical command. Keep the key before awaiting and reuse it if the response is lost.
+    /// Generic claim retries return `Error::ClaimReplayed`; prefer `claim` for explicit outcomes.
     pub async fn submit(&self, key: CommandId, command: Command<'_>) -> Result<TaskVersion, Error> {
         let caller = self.caller;
         // Own borrowed payloads before handing the operation to the connection thread.
@@ -452,7 +472,7 @@ impl SqliteSession {
 impl Storage for Transaction<'_> {
     #[cfg(feature = "schedule")]
     fn schedule_book(&self, id: TaskId) -> Result<crate::schedule::ScheduleBook, Error> {
-        if check_format(self)? == 5 {
+        if matches!(check_format(self)?, 5 | 7) {
             return Ok(Default::default());
         }
         let body: Option<String> = self
@@ -624,14 +644,23 @@ impl Storage for Transaction<'_> {
         #[cfg(feature = "schedule")]
         if let Some(book) = updates.schedules {
             // Merely opening an existing workspace with extra features must not upgrade it.
-            if check_format(self)? == 5 {
+            let format = check_format(self)?;
+            if matches!(format, 5 | 7) {
                 self.execute_batch(SCHEDULES).map_err(storage)?;
-                self.pragma_update(None, "user_version", 6)
+                self.pragma_update(None, "user_version", format + 1)
                     .map_err(storage)?;
             }
             self.execute("INSERT INTO schedules VALUES (?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body",params![id,encode(&book)?]).map_err(storage)?;
         }
         if let Some(log) = updates.executions {
+            // Old readers must not mistake a local acceptance for an unconfirmed external attempt.
+            if matches!(event.change, Change::ClaimedLocal(_)) {
+                let format = check_format(self)?;
+                if format < 7 {
+                    self.pragma_update(None, "user_version", format + 2)
+                        .map_err(storage)?;
+                }
+            }
             if let Change::Connected(run) = event.change {
                 let external = log.run(run)?.external.as_ref().ok_or(Error::InvalidStore)?;
                 let claimed = i64::try_from(run.0.revision).map_err(|_| Error::InvalidStore)?;

@@ -19,6 +19,49 @@ impl fmt::Display for RunId {
     }
 }
 
+/// Who accepts a read-only attempt. Local acceptance commits with the claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
+pub enum ClaimMode {
+    /// The host takes responsibility without an external execution ID.
+    Local,
+    /// Acceptance is unknown until the executor is connected or non-delivery is proven.
+    #[default]
+    External,
+}
+
+/// Only a newly acquired attempt permits one invocation. Never dispatch from a cached reply.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Claim {
+    Acquired(RunId),
+    /// Historical receipt, not evidence of delivery or current ownership.
+    Replayed(RunId),
+}
+
+/// A point-in-time observation for the designated executor, never a reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestState {
+    Ready,
+    /// This request has an accepted attempt, not necessarily a result.
+    Active(RunId),
+    /// Check the executor by run ID before doing anything else.
+    Unconfirmed(RunId),
+    Succeeded,
+    Cancelled,
+    /// Includes ActiveRun when another request occupies the task.
+    Unavailable(Error),
+}
+
+/// One of the caller's requests without any previous outputs or external identities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub request: RequestId,
+    pub operation: String,
+    pub state: RequestState,
+}
+
 /// A returned value, not necessarily an artifact or evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
@@ -59,6 +102,8 @@ pub enum Execution {
     },
     /// Reserve a new attempt. Its delivery is unconfirmed until connected or proven undelivered.
     Claim(RequestId),
+    /// Claim and accept direct execution in one change. Prefer the session's typed claim method.
+    ClaimLocal(RequestId),
     /// Bind an accepted external execution to the original attempt.
     Connect(RunId, ExternalRef),
     Report(RunId, Outcome),
@@ -75,6 +120,7 @@ impl Execution {
             Self::MaterialChanged(_) => Change::MaterialChanged,
             Self::Request { .. } => Change::ExecutionRequested,
             Self::Claim(id) => Change::Claimed(*id),
+            Self::ClaimLocal(id) => Change::ClaimedLocal(*id),
             Self::Connect(id, _) => Change::Connected(*id),
             Self::Report(id, _) => Change::Reported(*id),
             Self::Cancel(id) => Change::RequestCancelled(*id),
@@ -147,7 +193,11 @@ impl Execution {
                     field(&mut h, s);
                 }
             }
-            Self::RequireEvidence(None) | Self::Claim(_) | Self::Cancel(_) | Self::Accept(_) => {}
+            Self::RequireEvidence(None)
+            | Self::Claim(_)
+            | Self::ClaimLocal(_)
+            | Self::Cancel(_)
+            | Self::Accept(_) => {}
         }
         h.finalize().into()
     }
@@ -178,9 +228,18 @@ pub struct Run {
     pub id: RunId,
     pub request: RequestId,
     pub owner: ActorId,
+    /// Old records only supported external delivery, even when the ID was still missing.
+    #[cfg_attr(feature = "sqlite", serde(default))]
+    pub mode: ClaimMode,
     pub external: Option<ExternalRef>,
     pub outcome: Option<Outcome>,
     pub cancelled: bool,
+}
+
+impl Run {
+    pub(crate) fn accepted(&self) -> bool {
+        self.mode == ClaimMode::Local || self.external.is_some()
+    }
 }
 
 /// Execution details are fetched separately from task lists.
@@ -210,7 +269,7 @@ impl Executions {
     pub fn run(&self, id: RunId) -> Result<&Run, Error> {
         self.runs.iter().find(|r| r.id == id).ok_or(Error::NotFound)
     }
-    /// An attempt without an external ID may already have been dispatched. Reconcile it first.
+    /// An external attempt without an ID may already have been dispatched. Reconcile it first.
     pub fn active(&self) -> Option<&Run> {
         self.runs
             .iter()
@@ -322,24 +381,18 @@ impl Executions {
                     material_changed: false,
                 });
             }
-            Execution::Claim(id) => {
-                let request = self.request(*id)?;
-                if request.executor != actor {
-                    return Err(Error::NotOwner);
-                }
-                if self.active().is_some() {
-                    return Err(Error::ActiveRun);
-                }
-                if !request.current(task) {
-                    return Err(Error::OutdatedInput);
-                }
-                if self.succeeded(*id) {
-                    return Err(Error::InvalidExecution);
-                }
+            Execution::Claim(id) | Execution::ClaimLocal(id) => {
+                // Storage checks the same eligibility as the candidate query before staging.
+                let mode = if matches!(action, Execution::ClaimLocal(_)) {
+                    ClaimMode::Local
+                } else {
+                    ClaimMode::External
+                };
                 self.runs.push(Run {
                     id: RunId(next),
                     request: *id,
                     owner: actor,
+                    mode,
                     external: None,
                     outcome: None,
                     cancelled: false,
@@ -347,14 +400,14 @@ impl Executions {
             }
             Execution::Connect(id, external) => {
                 let run = self.owned_active(*id, actor)?;
-                if run.external.is_some() {
+                if run.accepted() {
                     return Err(Error::InvalidExecution);
                 }
                 run.external = Some(external.clone());
             }
             Execution::Report(id, outcome) => {
                 let run = self.owned_active(*id, actor)?;
-                if run.external.is_none() != matches!(outcome, Outcome::NotDelivered) {
+                if run.accepted() == matches!(outcome, Outcome::NotDelivered) {
                     return Err(Error::InvalidExecution);
                 }
                 if let Outcome::Succeeded {
@@ -380,7 +433,7 @@ impl Executions {
                     .last_mut()
                     .filter(|r| r.request == *id && r.outcome.is_none())
                 {
-                    if run.external.is_none() {
+                    if !run.accepted() {
                         return Err(Error::ActiveRun);
                     }
                     run.cancelled = true;
@@ -432,7 +485,7 @@ impl Request {
         task.basis(input)
     }
 
-    fn current(&self, task: &Task) -> bool {
+    pub(crate) fn current(&self, task: &Task) -> bool {
         !self.cancelled && !self.material_changed && task.version_for(self.basis).is_ok()
     }
 }
