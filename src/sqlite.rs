@@ -11,6 +11,8 @@ use tokio_rusqlite::{
     rusqlite::{self, OptionalExtension, Transaction, TransactionBehavior, params},
 };
 
+pub(crate) mod validation;
+
 const SCHEMA: &str = "
 CREATE TABLE actors(id TEXT PRIMARY KEY NOT NULL);
 CREATE TABLE workspace(local_actor TEXT NOT NULL REFERENCES actors(id));
@@ -21,11 +23,22 @@ CREATE TABLE permissions(actor TEXT REFERENCES actors(id), task TEXT REFERENCES 
 CREATE TABLE history(task TEXT REFERENCES tasks(id), revision INTEGER, event TEXT NOT NULL, PRIMARY KEY(task,revision)) WITHOUT ROWID;
 CREATE TABLE receipts(id TEXT PRIMARY KEY NOT NULL, intent TEXT NOT NULL, task TEXT NOT NULL, revision INTEGER NOT NULL,
     FOREIGN KEY(task,revision) REFERENCES history(task,revision));
-PRAGMA application_id = 1330664019;
-PRAGMA user_version = 1;";
+PRAGMA application_id = 1330664019;";
+const EXECUTIONS: &str = "CREATE TABLE executions(task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), body TEXT NOT NULL);
+CREATE TABLE bindings(source TEXT, external_key TEXT, task TEXT NOT NULL REFERENCES tasks(id), revision INTEGER NOT NULL,
+PRIMARY KEY(source, external_key), FOREIGN KEY(task, revision) REFERENCES history(task, revision)) WITHOUT ROWID;";
+const POLICIES: &str = "CREATE TABLE policies(task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), body TEXT NOT NULL);
+CREATE TABLE uncertain(identity BLOB PRIMARY KEY NOT NULL, task TEXT NOT NULL REFERENCES tasks(id));
+CREATE INDEX uncertain_task ON uncertain(task);";
+const SCHEDULES: &str = "CREATE TABLE schedules(task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), body TEXT NOT NULL);";
+const RECEIPT_INDEX: &str = "CREATE UNIQUE INDEX receipt_version ON receipts(task,revision);";
 
-fn storage(_: rusqlite::Error) -> Error {
-    Error::Storage
+fn storage(error: rusqlite::Error) -> Error {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    match error.sqlite_error_code() {
+        Some(DatabaseCorrupt | NotADatabase) => Error::InvalidStore,
+        _ => Error::Storage,
+    }
 }
 fn encode(value: &impl serde::Serialize) -> Result<String, Error> {
     serde_json::to_string(value).map_err(|_| Error::Storage)
@@ -45,26 +58,27 @@ fn decode_task(id: TaskId, body: String) -> Result<Task, Error> {
     Ok(task)
 }
 
-fn initialize(conn: &mut rusqlite::Connection) -> Result<ActorId, Error> {
+fn initialize(conn: &mut rusqlite::Connection, create: bool) -> Result<ActorId, Error> {
     conn.busy_timeout(Duration::from_secs(5)).map_err(storage)?;
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
         .map_err(storage)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
-    let app: u32 = tx
+    let app: i64 = tx
         .query_row("PRAGMA application_id", [], |r| r.get(0))
         .map_err(storage)?;
-    let format: u32 = tx
+    let format: i64 = tx
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(storage)?;
     let local = match (app, format) {
         (0, 0)
-            if tx
-                .query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
-                    r.get::<_, bool>(0)
-                })
-                .map_err(storage)? =>
+            if create
+                && tx
+                    .query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
+                        r.get::<_, bool>(0)
+                    })
+                    .map_err(storage)? =>
         {
             let local = ActorId::new();
             tx.execute_batch(SCHEMA).map_err(storage)?;
@@ -74,41 +88,44 @@ fn initialize(conn: &mut rusqlite::Connection) -> Result<ActorId, Error> {
                 .map_err(storage)?;
             local
         }
-        (1330664019, 1..=4) if format < 4 || cfg!(feature = "schedule") => {
+        (1330664019, 1..=6)
+            if !create && (!matches!(format, 4 | 6) || cfg!(feature = "schedule")) =>
+        {
             let id: String = tx
                 .query_row(
                     "SELECT local_actor FROM workspace JOIN actors ON id=local_actor",
                     [],
                     |r| r.get(0),
                 )
-                .map_err(|_| Error::InvalidStore)?;
+                .map_err(validation::invalid)?;
             id.parse().map_err(|_| Error::InvalidStore)?
         }
         _ => return Err(Error::InvalidStore),
     };
     if format < 2 {
-        tx.execute_batch("CREATE TABLE executions(task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), body TEXT NOT NULL);
-            CREATE TABLE bindings(source TEXT, external_key TEXT, task TEXT NOT NULL REFERENCES tasks(id), revision INTEGER NOT NULL,
-                PRIMARY KEY(source, external_key), FOREIGN KEY(task, revision) REFERENCES history(task, revision)) WITHOUT ROWID;
-            PRAGMA user_version = 2;").map_err(storage)?;
+        tx.execute_batch(EXECUTIONS).map_err(validation::invalid)?;
     }
     if format < 3 {
-        tx.execute_batch("CREATE TABLE policies(task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), body TEXT NOT NULL);
-            CREATE TABLE uncertain(identity BLOB PRIMARY KEY NOT NULL, task TEXT NOT NULL REFERENCES tasks(id));
-            CREATE INDEX uncertain_task ON uncertain(task);
-            PRAGMA user_version = 3;").map_err(storage)?;
+        tx.execute_batch(POLICIES).map_err(validation::invalid)?;
     }
 
+    if format < 5 {
+        tx.execute_batch(RECEIPT_INDEX)
+            .map_err(validation::invalid)?;
+        tx.pragma_update(None, "user_version", if format == 4 { 6 } else { 5 })
+            .map_err(storage)?;
+    }
+    validation::workspace(&tx, local)?;
     tx.commit().map_err(|_| Error::OutcomeUnknown)?;
     Ok(local)
 }
 
 // Another connection may have enabled scheduling since this file was opened.
-fn check_format(tx: &Transaction<'_>) -> Result<u32, Error> {
-    let version: u32 = tx
+fn check_format(tx: &Transaction<'_>) -> Result<i64, Error> {
+    let version: i64 = tx
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(storage)?;
-    if version == 3 || (version == 4 && cfg!(feature = "schedule")) {
+    if version == 5 || (version == 6 && cfg!(feature = "schedule")) {
         Ok(version)
     } else {
         Err(Error::InvalidStore)
@@ -129,19 +146,38 @@ pub struct SqliteSession {
 }
 
 impl Sqlite {
-    /// Create or reopen a file without replacing an unknown schema.
+    /// Create a new workspace exclusively. Even an empty existing file is never reused.
+    pub async fn create(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::connect(path.as_ref(), true).await
+    }
+
+    /// Reopen an existing workspace without creating or initializing a missing or empty file.
+    /// Checks stored relationships and upgrades compatible formats before returning a session.
+    /// A format or consistency error leaves the workspace unmodified. Do not fall back to creation.
+    /// Compare the local actor with the identity retained by your host before resuming work.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let path = path.as_ref();
+        Self::connect(path.as_ref(), false).await
+    }
+
+    async fn connect(path: &Path, create: bool) -> Result<Self, Error> {
         if path.as_os_str().is_empty() || path == Path::new(":memory:") {
             return Err(Error::InvalidStore);
         }
-        let flags =
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
-        let connection = Connection::open_with_flags(path, flags)
-            .await
-            .map_err(storage)?;
+        // Reserve the path exclusively on the connection thread, not on the host executor.
+        let path = path.to_owned();
+        let connection = Connection::open_in_memory().await.map_err(storage)?;
         let actor = connection
-            .call_raw(initialize)
+            .call_raw(move |conn| {
+                if create {
+                    std::fs::File::create_new(&path).map_err(|_| Error::Storage)?;
+                }
+                *conn = rusqlite::Connection::open_with_flags(
+                    path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                )
+                .map_err(storage)?;
+                initialize(conn, create)
+            })
             .await
             .map_err(|_| Error::Storage)??;
         Ok(Self {
@@ -332,7 +368,7 @@ impl SqliteSession {
         self.read(move |tx| tx.preview(caller, version, &proposal))
             .await
     }
-    /// Read scoped status, never raw proposal arguments.
+    /// Read scoped status. An empty effects list does not imply that reconciliation is unnecessary.
     pub async fn review(&self, id: TaskId) -> Result<Review, Error> {
         let caller = self.caller;
         self.read(move |tx| tx.review(caller, id)).await
@@ -416,7 +452,7 @@ impl SqliteSession {
 impl Storage for Transaction<'_> {
     #[cfg(feature = "schedule")]
     fn schedule_book(&self, id: TaskId) -> Result<crate::schedule::ScheduleBook, Error> {
-        if check_format(self)? == 3 {
+        if check_format(self)? == 5 {
             return Ok(Default::default());
         }
         let body: Option<String> = self
@@ -588,8 +624,10 @@ impl Storage for Transaction<'_> {
         #[cfg(feature = "schedule")]
         if let Some(book) = updates.schedules {
             // Merely opening an existing workspace with extra features must not upgrade it.
-            if check_format(self)? == 3 {
-                self.execute_batch("CREATE TABLE schedules(task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), body TEXT NOT NULL); PRAGMA user_version=4;").map_err(storage)?;
+            if check_format(self)? == 5 {
+                self.execute_batch(SCHEDULES).map_err(storage)?;
+                self.pragma_update(None, "user_version", 6)
+                    .map_err(storage)?;
             }
             self.execute("INSERT INTO schedules VALUES (?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body",params![id,encode(&book)?]).map_err(storage)?;
         }

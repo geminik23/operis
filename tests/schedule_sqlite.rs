@@ -75,7 +75,7 @@ fn occurrence_request_grant_and_receipt_commit_together_across_connections() -> 
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("work.db");
     block_on(async {
-        let db = Sqlite::open(&file).await?;
+        let db = Sqlite::create(&file).await?;
         let s = db.local();
         let t = submit(s, Command::Create("Check")).await?;
         let request = ScheduledRequest {
@@ -185,7 +185,7 @@ fn each_review_is_bound_to_its_occurrence_and_unknown_blocks_the_next() -> Resul
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("work.db");
     block_on(async {
-        let db = Sqlite::open(&file).await?;
+        let db = Sqlite::create(&file).await?;
         let s = db.local();
         let t = submit(s, Command::Create("Review")).await?;
         let independent = submit(s, Command::Schedule(t, &add(Action::Record))).await?;
@@ -274,7 +274,7 @@ fn schedule_format_is_opted_in_only_on_first_successful_write() -> Result<(), Er
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("work.db");
     block_on(async {
-        let db = Sqlite::open(&file).await?;
+        let db = Sqlite::create(&file).await?;
         let conn = Connection::open(&file).unwrap();
         let format = || {
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
@@ -282,16 +282,16 @@ fn schedule_format_is_opted_in_only_on_first_successful_write() -> Result<(), Er
         };
         let t = submit(db.local(), Command::Create("Check")).await?;
         assert!(db.local().schedules(t.id).await?.entries().is_empty());
-        assert_eq!(format(), 3);
+        assert_eq!(format(), 5);
         conn.execute_batch("CREATE TRIGGER fail_receipt BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
         assert_eq!(
             submit(db.local(), Command::Schedule(t, &add(Action::Record))).await,
             Err(Error::Storage)
         );
-        assert_eq!(format(), 3);
+        assert_eq!(format(), 5);
         conn.execute_batch("DROP TRIGGER fail_receipt").unwrap();
         submit(db.local(), Command::Schedule(t, &add(Action::Record))).await?;
-        assert_eq!(format(), 4);
+        assert_eq!(format(), 6);
         db.close().await
     })
 }
@@ -301,7 +301,7 @@ fn restart_coalesces_a_long_backlog_without_dispatching_a_write() -> Result<(), 
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("work.db");
     block_on(async {
-        let db = Sqlite::open(&file).await?;
+        let db = Sqlite::create(&file).await?;
         let s = db.local();
         let t = submit(s, Command::Create("Weekly review")).await?;
         let rule = Rule {

@@ -38,8 +38,8 @@ pub enum Input {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 pub struct Basis {
-    definition: TaskVersion,
-    assignment: Option<u64>,
+    pub(crate) definition: TaskVersion,
+    pub(crate) assignment: Option<u64>,
 }
 
 /// Current work as observed through [`crate::Operis::get`].
@@ -59,8 +59,8 @@ pub struct Task {
     pub created_at: SystemTime,
     pub updated_at: SystemTime,
     // Reuse edit revisions as markers, so reverting a change cannot revive an old input.
-    definition_at: u64,
-    assigned_at: u64,
+    pub(crate) definition_at: u64,
+    pub(crate) assigned_at: u64,
 }
 
 /// A history entry never carries a linked task ID or an external reference payload.

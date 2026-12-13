@@ -6,6 +6,9 @@ use crate::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "sqlite")]
+mod validation;
+
 type Digest = [u8; 32];
 
 /// Identity of the revision that issued a grant. Knowing it does not confer authority.
@@ -133,6 +136,32 @@ impl Fingerprint {
         self.add(v.id.to_string());
         self.add(v.revision.to_le_bytes());
     }
+    fn grant(
+        &mut self,
+        caller: Caller,
+        permission: Digest,
+        #[cfg(feature = "schedule")] occurrence: Option<crate::schedule::OccurrenceId>,
+        usage: Usage,
+        expires: Option<SystemTime>,
+    ) {
+        self.add(caller.actor.to_string());
+        self.add(caller.agent.map(|id| id.to_string()).unwrap_or_default());
+        self.add(permission);
+        #[cfg(feature = "schedule")]
+        if let Some(id) = occurrence {
+            self.version(id.0);
+        }
+        self.add([u8::from(usage == Usage::Once)]);
+        if let Some(expiry) = expires {
+            self.add(
+                expiry
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+                    .to_le_bytes(),
+            );
+        }
+    }
     pub(crate) fn finish(self) -> Digest {
         self.0.finalize().into()
     }
@@ -237,7 +266,65 @@ impl Proposal {
         h.finish()
     }
 }
+// Keep the grant and attempt links that cannot be recovered from an opaque input digest.
+#[cfg(feature = "sqlite")]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StepLink {
+    pub grant: GrantId,
+    pub change: Change,
+    pub target: Option<TaskVersion>,
+    pub input: Option<Digest>,
+}
+
+#[cfg(feature = "sqlite")]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum PolicyLinks {
+    Revoke(GrantId),
+    Disclose(GrantId),
+    Edits {
+        steps: Vec<StepLink>,
+        effect: Option<(GrantId, Digest)>,
+    },
+    Begin(TaskVersion),
+    Resolve(TaskVersion),
+}
+
 impl Policy {
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn links(&self) -> Option<PolicyLinks> {
+        let (steps, effect) = match self {
+            Self::Grant(_) => return None,
+            Self::Revoke(g) => return Some(PolicyLinks::Revoke(*g)),
+            Self::Disclose(d) => return Some(PolicyLinks::Disclose(d.grant)),
+            Self::Begin { approval, .. } => return Some(PolicyLinks::Begin(*approval)),
+            Self::Resolve { attempt, .. } => return Some(PolicyLinks::Resolve(*attempt)),
+            Self::Change(step) => (std::slice::from_ref(step), None),
+            Self::Propose(p) | Self::Approve(p) => (
+                p.steps.as_slice(),
+                p.effect.as_ref().map(|(g, e)| (*g, e.identity())),
+            ),
+        };
+        Some(PolicyLinks::Edits {
+            steps: steps
+                .iter()
+                .map(|s| StepLink {
+                    grant: s.grant,
+                    change: s.edit.command(s.grant.0).change(),
+                    target: match s.edit {
+                        Edit::Link(v, _) => Some(v),
+                        _ => None,
+                    },
+                    input: match &s.edit {
+                        Edit::Attach(r) => Some(r.fingerprint()),
+                        Edit::Goal(text) => Some(blake3::hash(text.trim().as_bytes()).into()),
+                        _ => None,
+                    },
+                })
+                .collect(),
+            effect,
+        })
+    }
+
     pub(crate) fn change(&self) -> Change {
         match self {
             Self::Grant(_) => Change::PermissionGranted,
@@ -261,23 +348,20 @@ impl Policy {
         let mut h = Fingerprint::new();
         match self {
             Self::Grant(g) => {
-                h.add(g.principal.to_string());
-                h.add(g.agent.map(|id| id.to_string()).unwrap_or_default());
-                h.add(g.permission.digest());
-                #[cfg(feature = "schedule")]
-                if let Permission::Occurrence(id, _) = &g.permission {
-                    h.version(id.0);
-                }
-                h.add([u8::from(g.usage == Usage::Once)]);
-                if let Some(expiry) = g.expires_at {
-                    h.add(
-                        expiry
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos()
-                            .to_le_bytes(),
-                    );
-                }
+                h.grant(
+                    Caller {
+                        actor: g.principal,
+                        agent: g.agent,
+                    },
+                    g.permission.digest(),
+                    #[cfg(feature = "schedule")]
+                    match &g.permission {
+                        Permission::Occurrence(id, _) => Some(*id),
+                        _ => None,
+                    },
+                    g.usage,
+                    g.expires_at,
+                );
             }
             Self::Revoke(id) => h.version(id.0),
             Self::Change(step) => {
@@ -337,6 +421,8 @@ pub struct EffectView {
 /// A scoped summary, without effect arguments, fingerprints or grant contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Review {
+    /// An unresolved effect on this task blocks completion, even if its details are private.
+    pub reconciliation_required: bool,
     pub proposal: Option<ReviewState>,
     pub effects: Vec<EffectView>,
 }
@@ -435,16 +521,8 @@ impl Ledger {
         previous: TaskVersion,
         next: TaskVersion,
     ) -> Result<bool, Error> {
-        use crate::schedule::{Schedule, ScheduleId};
-        let changed = match *action {
-            Schedule::Add { .. } => ScheduleId(next),
-            Schedule::Pause(id)
-            | Schedule::Cancel(id)
-            | Schedule::Resume { id, .. }
-            | Schedule::Replace { id, .. }
-            | Schedule::Tick { id, .. }
-            | Schedule::Deliver { id, .. } => id,
-        };
+        let changed = crate::schedule::changed_schedule(action.change(), next)
+            .ok_or(Error::InvalidSchedule)?;
         let mut updated = false;
         for effect in &mut self.effects {
             if effect.ready_at != previous
@@ -571,7 +649,11 @@ impl Ledger {
                 state,
             });
         }
-        Ok(Review { proposal, effects })
+        Ok(Review {
+            reconciliation_required: self.unknown().next().is_some(),
+            proposal,
+            effects,
+        })
     }
 }
 
@@ -803,7 +885,8 @@ impl<S: Storage> ReviewContext<'_, S> {
                 {
                     return Err(Error::PermissionDenied);
                 }
-                if e.reviewed != effect.reviewed()
+                if e.identity != effect.identity()
+                    || e.reviewed != effect.reviewed()
                     || e.ready_at != version
                     || !targets_current(self.store, &e.targets, e.caller, self.task.created_by)?
                     || !matches!(e.state, EffectState::Ready | EffectState::NotStarted)

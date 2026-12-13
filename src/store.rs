@@ -30,23 +30,24 @@ pub(crate) struct Record {
 #[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Intent {
-    caller: Caller,
-    target: Option<TaskVersion>,
-    change: Change,
-    related: Option<TaskId>,
-    text_hash: Option<[u8; 32]>,
+    pub(crate) caller: Caller,
+    pub(crate) target: Option<TaskVersion>,
+    pub(crate) change: Change,
+    pub(crate) related: Option<TaskId>,
+    pub(crate) text_hash: Option<[u8; 32]>,
+    #[cfg(feature = "sqlite")]
+    #[serde(default)]
+    pub(crate) policy: Option<crate::policy::PolicyLinks>,
+    #[cfg(all(feature = "sqlite", feature = "schedule"))]
+    #[serde(default)]
+    pub(crate) scheduled_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Intent {
     fn new(caller: Caller, command: Command<'_>) -> Self {
         let text_hash = match command {
             Command::Attach(_, reference) | Command::Detach(_, reference) => {
-                // Separate opaque components even if their concatenations match.
-                let mut hash = blake3::Hasher::new();
-                hash.update(&(reference.source().len() as u64).to_le_bytes());
-                hash.update(reference.source().as_bytes());
-                hash.update(reference.key().as_bytes());
-                Some(hash.finalize())
+                Some(blake3::Hash::from(reference.fingerprint()))
             }
             Command::Execution(_, action) => Some(blake3::Hash::from(action.fingerprint())),
             Command::Policy(_, action) => Some(blake3::Hash::from(action.fingerprint())),
@@ -60,6 +61,20 @@ impl Intent {
             change: command.change(),
             related: command.relation().map(|link| link.target),
             text_hash: text_hash.map(Into::into),
+            #[cfg(feature = "sqlite")]
+            policy: match command {
+                Command::Policy(_, action) => action.links(),
+                _ => None,
+            },
+            #[cfg(all(feature = "sqlite", feature = "schedule"))]
+            scheduled_at: match command {
+                Command::Schedule(
+                    _,
+                    crate::schedule::Schedule::Add { at, .. }
+                    | crate::schedule::Schedule::Replace { at, .. },
+                ) => Some(*at),
+                _ => None,
+            },
         }
     }
 }

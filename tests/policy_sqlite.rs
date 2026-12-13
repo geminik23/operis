@@ -46,7 +46,7 @@ fn failed_batch_commit_preserves_permissions_and_private_arguments() -> Result<(
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tasks.db");
     block_on(async {
-        let db = Sqlite::open(&path).await?;
+        let db = Sqlite::create(&path).await?;
         let s = db.local();
         let t = s.submit(CommandId::new(), Command::Create("Check")).await?;
         let a = apply(s, t, issue(s, Permission::Change(Edit::Start))).await?;
@@ -123,7 +123,7 @@ fn competing_sends_leave_one_unknown_across_cancel_and_restart() -> Result<(), E
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tasks.db");
     block_on(async {
-        let db = Sqlite::open(&path).await?;
+        let db = Sqlite::create(&path).await?;
         let other = Sqlite::open(&path).await?;
         let a = prepare(db.local(), send()).await?;
         let b = prepare(other.local(), send()).await?;
@@ -216,7 +216,7 @@ fn disclosure_and_live_agent_permissions_are_checked_at_commit() -> Result<(), E
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tasks.db");
     block_on(async {
-        let db = Sqlite::open(&path).await?;
+        let db = Sqlite::create(&path).await?;
         let s = db.local();
         let agent = db.register_actor().await?;
         let t = s

@@ -159,7 +159,7 @@ fn main() -> Result<(), operis::Error> {
 - The direct task creator with edit access issues and revokes grants. Each binds the task, principal, optional intermediary and exact change, disclosure or external effect. `Once` covers one committed use; `Persistent` permits new matching uses until expiry or revocation. Neither bypasses current task access. A host can prompt for each use or use an existing setting. An effect still requires explicit review for each new request.
 - A `Proposal` contains ordered, granted edits on one source task and optionally one effect. `preview` checks without saving or consuming. `Policy::Propose` records the proposer and a fingerprint, not the raw arguments. Keep the exact proposal in the host. One pending proposal per task is supported; a new proposal replaces the previous one. The creator submits `Policy::Approve` against the returned version with exactly the reviewed proposal. The batch, grant use, history and approval commit together. A changed source or linked target, reordered step or changed operation, contract, destination or bytes requires fresh review. Ordinary changes that become part of the task, such as its new goal, remain visible to task readers.
 - `disclose(key, version, &disclosure)` releases only the selected successful run's output to the host, not its artifact, external ID or evidence. A `Permission::Disclose` must match that run and the verified destination. The host must route the value only to that destination. Never send an entire task, history or execution log to a model. Direct task readers still see local execution details; local visibility is not permission to transmit them.
-- `review(id)` provides redacted pending, re-review and effect states for the creator and relevant participants. It is not a grant. Grant and policy changes advance the task revision. `Execution::Accept` completes work, **not** an external authorization.
+- `review(id).reconciliation_required` tells any authorized task reader whether an unresolved effect on this task blocks completion. It reveals no destination, payload, count or other task ID. The scoped `effects` list can be empty even when this flag is true. Only the creator and relevant participants see the corresponding review details. A read is not a grant. Grant and policy changes advance the task revision. `Execution::Accept` completes work, **not** an external authorization.
 
 ### Before and after a provider call
 
@@ -244,11 +244,13 @@ fn main() -> Result<(), operis::Error> {
         let file = dir.path().join("work.db");
         let key = CommandId::new();
         let create = Command::Create("Verify totals");
-        let db = Sqlite::open(&file).await?;
+        let db = Sqlite::create(&file).await?;
+        let workspace = db.local().actor();
         let initial = db.local().submit(key, create).await?;
         db.close().await?;
 
         let db = Sqlite::open(&file).await?;
+        assert_eq!(db.local().actor(), workspace);
         let work = db.local();
         assert_eq!(work.submit(key, create).await?, initial);
         let latest = work.get(initial.id).await?;
@@ -259,7 +261,20 @@ fn main() -> Result<(), operis::Error> {
 
 ```
 
-- Supply an application-owned file path in an existing directory. An empty file initializes a workspace. Reopening the same file restores the local actor, registered participants, permissions, tasks, history, links and receipts. Protect the file like application data: a process with direct file access is outside the session boundary. This is not encryption or a backup/import facility. Opening an Operis format 1 or 2 file transactionally adds missing tables and upgrades it to format 3. The first committed schedule or scheduled request grant upgrades the file to format 4, which requires both `sqlite` and `schedule`. Opening or reading with both features alone does not opt a format 3 file into scheduling. Close older applications before upgrading. Older builds cannot open the upgraded file. Back up important data before upgrading. Other application files and unknown format versions are rejected.
+**Breaking change:** Use `Sqlite::create(path)` once with a new path in an existing directory. Even an existing empty file is refused. `Sqlite::open(path)` now requires an initialized workspace. Never fall back to creation after a failed reopen: a new workspace has none of the original receipts or outstanding sends. Keep the original local actor ID in the host and check it before resuming work. A different valid workspace is not a substitute for the expected one.
+
+### Recovery and storage compatibility
+
+Opening checks the schema, task history and receipts, relationships, execution ownership and bindings, grant uses, approvals, outstanding sends and scheduled requests in a single transaction before returning a session. This scans stored records and can delay other writers. It does not replay work or require old executors to be online. A revoked grant, a replaced rule or an unresolved send is not corruption. Read the current task and `review` before deciding how to proceed.
+
+| File | Behavior |
+|---|---|
+| Format 5 | Normal SQLite workspace. Reading with scheduling enabled does not change the format. |
+| Format 6 | Requires `sqlite,schedule`. The first committed schedule or scheduled request grant enables it. SQLite-only handles refuse further use after another connection upgrades the file. |
+| Experimental formats 1–4 | Only records with sufficient evidence can upgrade transactionally to 5 (1–3) or 6 (4). Older reviewed actions without grant/attempt links or rules without definition times cannot be reconstructed and are rejected, not reset. |
+| Unknown or inconsistent workspace | `InvalidStore`. Preserve the original; do not delete, repair automatically or retry as a new workspace. |
+
+Close older applications and back up important files before upgrading. Older builds cannot open upgraded files. Protect the file and host identity mapping. Checks compare retained facts and reproducible fingerprints; they cannot authenticate a file, reconstruct discarded inputs or protect against direct database edits. There is no encryption, automatic cleanup, physical deletion or backup/import API. Restoring an older copy can lose later receipts and sends. Reconcile externally before acting on it.
 - `db.local()` selects the original local actor. The host can also await `register_actor`, `set_access`, `session` and `via_agent`. Persist the displayed actor ID with the host's authenticated mapping and parse it as `ActorId` when reconnecting. An ID by itself never authenticates a caller.
 - `SqliteSession` returns owned results from `get`, `history`, `executions`, `relations`, `blockers` and `page`. Use `submit` with an explicit key for every durable task command. Retain the key and input before submitting, including across host restarts. A receipt records a fingerprint and the committed task version, not the old goal body. There is no automatic expiry or deletion. Plan for file growth.
 - A dedicated thread per open connection handles SQLite I/O. Writers reserve the transaction before checking access, retries or revisions. Task changes, history, initial access and the receipt commit together. Independent connections coordinate through SQLite. A busy writer may cause `Error::Storage` before commit after a five-second lock wait. `Error::InvalidStore` indicates unsupported or inconsistent data. Do not discard the original file.

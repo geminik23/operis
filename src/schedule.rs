@@ -177,6 +177,18 @@ pub enum Schedule {
         delivery: ExternalRef,
     },
 }
+pub(crate) fn changed_schedule(change: Change, v: TaskVersion) -> Option<ScheduleId> {
+    match change {
+        Change::ScheduleAdded => Some(ScheduleId(v)),
+        Change::ScheduleReplaced(id)
+        | Change::ScheduleCancelled(id)
+        | Change::SchedulePaused(id)
+        | Change::ScheduleResumed(id)
+        | Change::Occurred(id) => Some(id),
+        _ => None,
+    }
+}
+
 impl Schedule {
     pub(crate) fn change(&self) -> Change {
         match *self {
@@ -234,8 +246,7 @@ impl Schedule {
             } => {
                 h.add(at.to_rfc3339());
                 h.add(kind);
-                h.add(delivery.source());
-                h.add(delivery.key());
+                h.add(delivery_digest(delivery));
             }
             Self::Pause(_) | Self::Cancel(_) => {}
         }
@@ -421,10 +432,7 @@ impl ScheduleBook {
                 if !matches!(&entry.rule.trigger,Trigger::Event{kind:k} if k==kind) {
                     return Err(Error::InvalidSchedule);
                 }
-                let mut h = Fingerprint::new();
-                h.add(delivery.source());
-                h.add(delivery.key());
-                (*at, None, Some(h.finish()), false)
+                (*at, None, Some(delivery_digest(delivery)), false)
             }
             _ => return Err(Error::InvalidSchedule),
         };
@@ -459,6 +467,16 @@ impl ScheduleBook {
         Ok(request)
     }
 }
+
+fn delivery_digest(delivery: &ExternalRef) -> [u8; 32] {
+    let mut h = Fingerprint::new();
+    h.add(delivery.source());
+    h.add(delivery.key());
+    h.finish()
+}
+
+#[cfg(feature = "sqlite")]
+mod validation;
 
 pub(crate) fn stage(
     store: &impl Storage,

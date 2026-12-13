@@ -12,12 +12,12 @@ fn upgrading_manual_work_and_competing_claims_preserve_one_owner() -> Result<(),
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("prior.db");
     block_on(async {
-        let db = Sqlite::open(&file).await?;
+        let db = Sqlite::create(&file).await?;
         let key = CommandId::new();
         let t = db.local().submit(key, Command::Create("Existing")).await?;
         db.close().await?;
         // Reconstruct the previous on-disk shape without keeping a second library build.
-        Connection::open(&file).unwrap().execute_batch("DROP TABLE uncertain; DROP TABLE policies; DROP TABLE bindings; DROP TABLE executions; UPDATE tasks SET body=json_remove(body, '$.required_evidence'); PRAGMA user_version=1;").unwrap();
+        Connection::open(&file).unwrap().execute_batch("DROP INDEX receipt_version; UPDATE receipts SET intent=json_remove(intent, '$.policy', '$.scheduled_at'); DROP TABLE uncertain; DROP TABLE policies; DROP TABLE bindings; DROP TABLE executions; UPDATE tasks SET body=json_remove(body, '$.required_evidence'); PRAGMA user_version=1;").unwrap();
         let a = Sqlite::open(&file).await?;
         let b = Sqlite::open(&file).await?;
         assert_eq!(a.local().submit(key, Command::Create("Existing")).await?, t);
@@ -78,7 +78,7 @@ fn reconnect_after_each_dispatch_boundary_without_a_second_delivery() -> Result<
     let file = dir.path().join("work.db");
     block_on(async {
         let mut program = Counter::default();
-        let db = Sqlite::open(&file).await?;
+        let db = Sqlite::create(&file).await?;
         let actor = db.local().actor();
         let worker = db.register_actor().await?;
         let t = db
@@ -222,7 +222,7 @@ fn failed_commit_rolls_back_the_binding_attempt_history_and_receipt() -> Result<
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("work.db");
     block_on(async {
-        let db = Sqlite::open(&file).await?;
+        let db = Sqlite::create(&file).await?;
         let work = db.local();
         let t = work
             .submit(CommandId::new(), Command::Create("Count"))

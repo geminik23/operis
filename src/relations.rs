@@ -58,6 +58,15 @@ impl ExternalRef {
         })
     }
 
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        // Frame the first component so adjacent opaque values cannot alias.
+        let mut hash = blake3::Hasher::new();
+        hash.update(&(self.source.len() as u64).to_le_bytes());
+        hash.update(self.source.as_bytes());
+        hash.update(self.key.as_bytes());
+        hash.finalize().into()
+    }
+
     pub fn source(&self) -> &str {
         &self.source
     }

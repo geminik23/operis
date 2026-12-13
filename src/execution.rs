@@ -1,3 +1,5 @@
+#[cfg(feature = "sqlite")]
+mod validation;
 use crate::{ActorId, Basis, Change, Error, ExternalRef, Input, Task, TaskVersion};
 use std::fmt;
 

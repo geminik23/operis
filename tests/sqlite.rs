@@ -12,7 +12,7 @@ use tokio_rusqlite::rusqlite::Connection;
 fn memory_and_sqlite_have_the_same_command_contract() -> Result<(), Error> {
     let dir = tempfile::tempdir().unwrap();
     block_on(async {
-        let db = Sqlite::open(dir.path().join("tasks.db")).await?;
+        let db = Sqlite::create(dir.path().join("tasks.db")).await?;
         let durable = db.local();
         let mut memory = Operis::memory();
         let key = CommandId::new();
@@ -66,7 +66,7 @@ fn a_committed_command_survives_lost_reply_and_process_exit() -> Result<(), Erro
     const KEY: &str = "OPERIS_CHILD_KEY";
     if let (Some(path), Ok(key)) = (std::env::var_os(PATH), std::env::var(KEY)) {
         return block_on(async {
-            let db = Sqlite::open(path).await?;
+            let db = Sqlite::create(path).await?;
             let _ = db
                 .local()
                 .submit(key.parse()?, Command::Create("Review"))
@@ -124,7 +124,7 @@ fn failure_at_receipt_insertion_rolls_back_every_write() -> Result<(), Error> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("work.db");
     block_on(async {
-        let db = Sqlite::open(&path).await?;
+        let db = Sqlite::create(&path).await?;
         let conn = Connection::open(&path).unwrap();
         let task = db
             .local()
@@ -161,7 +161,7 @@ fn failure_at_receipt_insertion_rolls_back_every_write() -> Result<(), Error> {
 fn competing_connections_commit_once() -> Result<(), Error> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("work.db");
-    let first = block_on(Sqlite::open(&path))?;
+    let first = block_on(Sqlite::create(&path))?;
     let second = block_on(Sqlite::open(&path))?;
     let barrier = Barrier::new(2);
     let key = CommandId::new();
@@ -204,7 +204,7 @@ fn scoped_pages_and_live_revocation_survive_reopen() -> Result<(), Error> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tasks.db");
     block_on(async {
-        let db = Sqlite::open(&path).await?;
+        let db = Sqlite::create(&path).await?;
         let actor = db.register_actor().await?;
         let agent = db.register_actor().await?;
         let create = || db.local().submit(CommandId::new(), Command::Create("A"));
@@ -249,7 +249,7 @@ fn scoped_pages_and_live_revocation_survive_reopen() -> Result<(), Error> {
         );
         assert_eq!(reader.page(0, None).await, Err(Error::InvalidPageSize));
         db.close().await?;
-        let other = Sqlite::open(dir.path().join("other.db")).await?;
+        let other = Sqlite::create(dir.path().join("other.db")).await?;
         assert_eq!(
             other.local().page(2, Some(&cursor)).await,
             Err(Error::InvalidCursor)
@@ -279,7 +279,7 @@ fn handoffs_relations_and_caller_bound_receipts_persist() -> Result<(), Error> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tasks.db");
     block_on(async {
-        let db = Sqlite::open(&path).await?;
+        let db = Sqlite::create(&path).await?;
         let actor = db.register_actor().await?;
         let agent = db.register_actor().await?;
         let source = db
@@ -387,7 +387,7 @@ fn inconsistent_task_identity_cannot_redirect_a_write() -> Result<(), Error> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tasks.db");
     block_on(async {
-        let db = Sqlite::open(&path).await?;
+        let db = Sqlite::create(&path).await?;
         let work = db.local();
         let a = work.submit(CommandId::new(), Command::Create("A")).await?;
         let b = work.submit(CommandId::new(), Command::Create("B")).await?;
@@ -414,10 +414,10 @@ fn a_sqlite_only_handle_refuses_schedule_format_even_after_open() -> Result<(), 
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("work.db");
     block_on(async {
-        let db = Sqlite::open(&file).await?;
+        let db = Sqlite::create(&file).await?;
         Connection::open(&file)
             .unwrap()
-            .execute_batch("PRAGMA user_version=4;")
+            .execute_batch("PRAGMA user_version=6;")
             .unwrap();
         assert_eq!(db.local().page(1, None).await, Err(Error::InvalidStore));
         assert_eq!(
