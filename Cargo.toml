@@ -9,6 +9,7 @@ repository = "https://github.com/geminik23/operis"
 readme = "README.md"
 keywords = ["tasks", "handoff", "scheduling", "agents", "sqlite"]
 categories = ["data-structures"]
+authors = ["Jaemin Kim <geminik23@gmail.com>"]
 
 [package.metadata.docs.rs]
 all-features = true
