@@ -1,4 +1,6 @@
-use crate::{ActorId, Error, ExternalRef, Relation, RelationKind, TaskId};
+use crate::{
+    ActorId, Error, Execution, ExternalRef, Relation, RelationKind, RequestId, RunId, TaskId,
+};
 use std::time::SystemTime;
 
 /// An observed task revision, also the minimal receipt for a committed change.
@@ -24,6 +26,7 @@ pub enum TaskStatus {
 
 /// Declare whether the assigned account is an input, not merely a reviewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 pub enum Input {
     Goal,
     Assignee,
@@ -32,6 +35,7 @@ pub enum Input {
 /// Captures the task definition and optionally the current assignment for later comparison.
 /// This is not a credential, proof of completion, or permission to act.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 pub struct Basis {
     definition: TaskVersion,
     assignment: Option<u64>,
@@ -48,6 +52,9 @@ pub struct Task {
     pub created_by: ActorId,
     pub assignee: Option<ActorId>,
     pub references: Vec<ExternalRef>,
+    /// When set, completion requires explicit acceptance of matching current evidence.
+    #[cfg_attr(feature = "sqlite", serde(default))]
+    pub required_evidence: Option<String>,
     pub created_at: SystemTime,
     pub updated_at: SystemTime,
     // Reuse edit revisions as markers, so reverting a change cannot revive an old input.
@@ -71,6 +78,14 @@ pub enum Change {
     Unlinked(RelationKind),
     ReferenceAttached,
     ReferenceDetached,
+    MaterialChanged,
+    EvidencePolicyChanged,
+    ExecutionRequested,
+    Claimed(RequestId),
+    Connected(RunId),
+    Reported(RunId),
+    RequestCancelled(RequestId),
+    Accepted(RunId),
 }
 
 /// A committed fact, ordered by revision rather than wall clock time.
@@ -102,6 +117,8 @@ pub enum Command<'a> {
     Unlink(TaskVersion, Relation),
     Attach(TaskVersion, &'a ExternalRef),
     Detach(TaskVersion, &'a ExternalRef),
+    /// Record a host-managed, read-only execution step. This never invokes a program.
+    Execution(TaskVersion, &'a Execution),
 }
 
 impl Command<'_> {
@@ -124,7 +141,8 @@ impl Command<'_> {
             | Self::Link(v, _)
             | Self::Unlink(v, _)
             | Self::Attach(v, _)
-            | Self::Detach(v, _) => Some(v),
+            | Self::Detach(v, _)
+            | Self::Execution(v, _) => Some(v),
         }
     }
 
@@ -148,6 +166,7 @@ impl Command<'_> {
             Self::Unlink(_, link) => Change::Unlinked(link.kind),
             Self::Attach(..) => Change::ReferenceAttached,
             Self::Detach(..) => Change::ReferenceDetached,
+            Self::Execution(_, action) => action.change(),
         }
     }
 }
@@ -161,6 +180,7 @@ impl Task {
             created_by: actor,
             assignee: None,
             references: Vec::new(),
+            required_evidence: None,
             created_at: now,
             updated_at: now,
             definition_at: 1,
@@ -251,7 +271,19 @@ impl Task {
             }
             Command::Start(_) if matches!(self.status, Open | InReview) => self.status = InProgress,
             Command::RequestReview(_) if self.status == InProgress => self.status = InReview,
-            Command::Complete(_) => self.status = Completed,
+            Command::Execution(_, Execution::RequireEvidence(kind)) => {
+                if self.required_evidence == *kind
+                    || kind.as_ref().is_some_and(|s| s.trim().is_empty())
+                {
+                    return Err(Error::InvalidExecution);
+                }
+                self.required_evidence.clone_from(kind);
+                self.definition_at = next;
+            }
+            Command::Complete(_) | Command::Execution(_, Execution::Accept(_)) => {
+                self.status = Completed
+            }
+            Command::Execution(..) => {}
             Command::Cancel(_) => self.status = Cancelled,
             _ => return Err(Error::InvalidTransition(self.status)),
         }

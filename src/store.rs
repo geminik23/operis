@@ -1,6 +1,6 @@
 use crate::{
-    Access, ActorId, Blockers, Change, Command, CommandId, Cursor, Error, HistoryEntry, Page,
-    Relation, Task, TaskId, TaskStatus, TaskVersion,
+    Access, ActorId, Blockers, Change, Command, CommandId, Cursor, Error, Execution, Executions,
+    ExternalRef, HistoryEntry, Page, Relation, Task, TaskId, TaskStatus, TaskVersion,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -18,6 +18,7 @@ pub(crate) struct Record {
     pub task: Task,
     pub history: Vec<HistoryEntry>,
     links: Vec<Relation>,
+    executions: Executions,
     access: HashMap<ActorId, Access>,
 }
 
@@ -42,6 +43,7 @@ impl Intent {
                 hash.update(reference.key().as_bytes());
                 Some(hash.finalize())
             }
+            Command::Execution(_, action) => Some(blake3::Hash::from(action.fingerprint())),
             _ => command.goal().map(|goal| blake3::hash(goal.as_bytes())),
         };
         Self {
@@ -61,12 +63,21 @@ pub(crate) trait Storage {
     fn task(&self, id: TaskId) -> Result<Task, Error>;
     fn links(&self, id: TaskId) -> Result<Vec<Relation>, Error>;
     fn receipt(&self, id: CommandId) -> Result<Option<(Intent, TaskVersion)>, Error>;
+    fn execution_log(&self, id: TaskId) -> Result<Executions, Error>;
+    fn external_bound(&self, reference: &ExternalRef) -> Result<bool, Error>;
+    fn executions(&self, caller: Caller, id: TaskId) -> Result<Executions, Error> {
+        self.permission(caller, id)?;
+        let mut log = self.execution_log(id)?;
+        log.refresh(&self.task(id)?);
+        Ok(log)
+    }
     fn save(
         &mut self,
         task: Task,
         links: Vec<Relation>,
         event: HistoryEntry,
         receipt: Option<(CommandId, Intent)>,
+        executions: Option<Executions>,
     ) -> Result<(), Error>;
 
     fn permission(&self, caller: Caller, id: TaskId) -> Result<Access, Error> {
@@ -166,6 +177,7 @@ pub(crate) trait Storage {
             };
         }
         let now = SystemTime::now();
+        let mut executions = None;
         let (task, links) = if let Some(version) = target {
             if access != Some(Access::Edit) {
                 return Err(Error::ReadOnly);
@@ -197,13 +209,64 @@ pub(crate) trait Storage {
                         .ok_or(Error::NotLinked)?;
                     links.remove(i);
                 }
-                Command::Complete(_) => {
-                    let blockers = self.blockers(caller, id)?;
-                    if blockers.restricted || !blockers.visible.is_empty() {
-                        return Err(Error::Blocked);
+                Command::Execution(_, action) => {
+                    if caller.agent.is_some() {
+                        return Err(Error::NotOwner);
+                    }
+                    let mut log = self.execution_log(id)?;
+                    match action {
+                        Execution::Request { executor, .. } => {
+                            self.check_actor(*executor)?;
+                            if self.access(id, *executor)? != Some(Access::Edit) {
+                                return Err(Error::NotOwner);
+                            }
+                        }
+                        Execution::Claim(request) => {
+                            let requester = log.request(*request)?.requester;
+                            if self.access(id, requester)? != Some(Access::Edit) {
+                                return Err(Error::NotOwner);
+                            }
+                            for link in &links {
+                                if !link.child()
+                                    && self.task(link.target)?.status != TaskStatus::Completed
+                                {
+                                    return Err(Error::Blocked);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    log.apply(&task, caller.actor, action)?;
+                    if let Execution::Connect(_, reference) = action
+                        && self.external_bound(reference)?
+                    {
+                        return Err(Error::ExternalIdConflict);
+                    }
+                    executions = Some(log);
+                }
+                Command::Detach(_, reference) => {
+                    let mut log = self.execution_log(id)?;
+                    log.invalidate(reference);
+                    executions = Some(log);
+                }
+                Command::Complete(_) | Command::Cancel(_) => {
+                    if self.execution_log(id)?.active().is_some() {
+                        return Err(Error::ActiveRun);
+                    }
+                    if matches!(command, Command::Complete(_)) && task.required_evidence.is_some() {
+                        return Err(Error::EvidenceRequired);
                     }
                 }
                 _ => {}
+            }
+            if matches!(
+                command,
+                Command::Complete(_) | Command::Execution(_, Execution::Accept(_))
+            ) {
+                let blockers = self.blockers(caller, id)?;
+                if blockers.restricted || !blockers.visible.is_empty() {
+                    return Err(Error::Blocked);
+                }
             }
             task.apply(command, now)?;
             (task, links)
@@ -225,7 +288,7 @@ pub(crate) trait Storage {
             at: now,
             change: command.change(),
         };
-        self.save(task, links, event, pending)?;
+        self.save(task, links, event, pending, executions)?;
         Ok(version)
     }
 }
@@ -324,12 +387,29 @@ impl Storage for Store {
     fn receipt(&self, id: CommandId) -> Result<Option<(Intent, TaskVersion)>, Error> {
         Ok(self.receipts.get(&id).cloned())
     }
+    fn execution_log(&self, id: TaskId) -> Result<Executions, Error> {
+        Ok(self
+            .tasks
+            .get(&id)
+            .ok_or(Error::NotFound)?
+            .executions
+            .clone())
+    }
+    fn external_bound(&self, reference: &ExternalRef) -> Result<bool, Error> {
+        Ok(self.tasks.values().any(|r| {
+            r.executions
+                .runs()
+                .iter()
+                .any(|run| run.external.as_ref() == Some(reference))
+        }))
+    }
     fn save(
         &mut self,
         task: Task,
         links: Vec<Relation>,
         event: HistoryEntry,
         receipt: Option<(CommandId, Intent)>,
+        executions: Option<Executions>,
     ) -> Result<(), Error> {
         let version = task.version;
         if event.change == Change::Created {
@@ -341,6 +421,7 @@ impl Storage for Store {
                 task,
                 links,
                 history: vec![event],
+                executions: Executions::default(),
                 access: HashMap::from([(event.actor, Access::Edit)]),
             });
         } else {
@@ -348,6 +429,9 @@ impl Storage for Store {
             record.task = task;
             record.links = links;
             record.history.push(event);
+            if let Some(log) = executions {
+                record.executions = log;
+            }
         }
         if let Some((id, intent)) = receipt {
             self.receipts.insert(id, (intent, version));

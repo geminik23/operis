@@ -1,7 +1,7 @@
 //! One durable workspace per SQLite file. The connection thread never runs host callbacks.
 use crate::{
-    Access, ActorId, Blockers, Change, Command, CommandId, Cursor, Error, HistoryEntry, Page,
-    Relation, Task, TaskId, TaskVersion,
+    Access, ActorId, Blockers, Change, Command, CommandId, Cursor, Error, Executions, ExternalRef,
+    HistoryEntry, Page, Relation, Task, TaskId, TaskVersion,
     store::{Caller, Intent, Storage},
 };
 use std::{path::Path, time::Duration};
@@ -73,7 +73,7 @@ fn initialize(conn: &mut rusqlite::Connection) -> Result<ActorId, Error> {
                 .map_err(storage)?;
             local
         }
-        (1330664019, 1) => {
+        (1330664019, 1 | 2) => {
             let id: String = tx
                 .query_row(
                     "SELECT local_actor FROM workspace JOIN actors ON id=local_actor",
@@ -85,6 +85,12 @@ fn initialize(conn: &mut rusqlite::Connection) -> Result<ActorId, Error> {
         }
         _ => return Err(Error::InvalidStore),
     };
+    if format < 2 {
+        tx.execute_batch("CREATE TABLE executions(task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), body TEXT NOT NULL);
+            CREATE TABLE bindings(source TEXT, external_key TEXT, task TEXT NOT NULL REFERENCES tasks(id), revision INTEGER NOT NULL,
+                PRIMARY KEY(source, external_key), FOREIGN KEY(task, revision) REFERENCES history(task, revision)) WITHOUT ROWID;
+            PRAGMA user_version = 2;").map_err(storage)?;
+    }
     tx.commit().map_err(|_| Error::OutcomeUnknown)?;
     Ok(local)
 }
@@ -242,7 +248,7 @@ impl SqliteSession {
     /// Submit one logical command. Keep the key before awaiting and reuse it if the response is lost.
     pub async fn submit(&self, key: CommandId, command: Command<'_>) -> Result<TaskVersion, Error> {
         let caller = self.caller;
-        // Only the four variants with borrowed payloads need to copy data into the connection thread.
+        // Own borrowed payloads before handing the operation to the connection thread.
         macro_rules! send {
             ($command:expr) => {
                 self.write(move |tx| tx.submit(caller, Some(key), $command))
@@ -266,6 +272,10 @@ impl SqliteSession {
             Detach(v, reference) => {
                 let r = reference.clone();
                 send!(Detach(v, &r))
+            }
+            Execution(v, action) => {
+                let action = action.clone();
+                send!(Execution(v, &action))
             }
             Start(v) => send!(Start(v)),
             RequestReview(v) => send!(RequestReview(v)),
@@ -299,6 +309,12 @@ impl SqliteSession {
                 .collect()
         })
         .await
+    }
+
+    /// Read the task's execution log and input freshness in one scoped transaction.
+    pub async fn executions(&self, id: TaskId) -> Result<Executions, Error> {
+        let caller = self.caller;
+        self.read(move |tx| tx.executions(caller, id)).await
     }
 
     pub async fn relations(&self, id: TaskId) -> Result<Vec<Relation>, Error> {
@@ -403,12 +419,41 @@ impl Storage for Transaction<'_> {
         })
         .transpose()
     }
+    fn execution_log(&self, id: TaskId) -> Result<Executions, Error> {
+        let body: Option<String> = self
+            .query_row(
+                "SELECT body FROM executions WHERE task=?",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        let log: Executions = body.map(decode).transpose()?.unwrap_or_default();
+        if log.requests().iter().any(|r| r.id.0.id != id)
+            || log
+                .runs()
+                .iter()
+                .any(|r| r.id.0.id != id || r.request.0.id != id)
+        {
+            return Err(Error::InvalidStore);
+        }
+        Ok(log)
+    }
+    fn external_bound(&self, reference: &ExternalRef) -> Result<bool, Error> {
+        self.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bindings WHERE source=? AND external_key=?)",
+            [reference.source(), reference.key()],
+            |row| row.get(0),
+        )
+        .map_err(storage)
+    }
     fn save(
         &mut self,
         task: Task,
         links: Vec<Relation>,
         event: HistoryEntry,
         receipt: Option<(CommandId, Intent)>,
+        executions: Option<Executions>,
     ) -> Result<(), Error> {
         let id = task.version.id.to_string();
         let revision = i64::try_from(event.revision).map_err(|_| Error::Storage)?;
@@ -437,6 +482,18 @@ impl Storage for Transaction<'_> {
             params![id, revision, encode(&event)?],
         )
         .map_err(storage)?;
+        if let Some(log) = executions {
+            if let Change::Connected(run) = event.change {
+                let external = log.run(run)?.external.as_ref().ok_or(Error::InvalidStore)?;
+                let claimed = i64::try_from(run.0.revision).map_err(|_| Error::InvalidStore)?;
+                self.execute(
+                    "INSERT INTO bindings VALUES (?,?,?,?)",
+                    params![external.source(), external.key(), id, claimed],
+                )
+                .map_err(storage)?;
+            }
+            self.execute("INSERT INTO executions VALUES (?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body", params![id,encode(&log)?]).map_err(storage)?;
+        }
         if let Some((key, intent)) = receipt {
             self.execute(
                 "INSERT INTO receipts VALUES (?,?,?,?)",

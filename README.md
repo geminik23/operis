@@ -2,7 +2,7 @@
 
 A Rust SDK for tracking and coordinating work across people, software, and AI agents.
 
-**Status:** Early development. This checkout supports manual tasks, scoped handoffs and relationships in memory or in an optional SQLite file. The API and storage format are experimental.
+**Status:** Early development. This checkout supports manual tasks, scoped handoffs, relationships and host-reported execution results in memory or in an optional SQLite file. The API and storage format are experimental.
 
 ## Work continues beyond a single execution
 
@@ -37,7 +37,7 @@ A `TaskVersion` pairs a task ID with the revision you observed. Pass it to mutat
 
 - `create` starts a distinct `Open` task at revision 1. Goals are trimmed. Blank goals and edits that leave the goal unchanged are rejected.
 - `start` moves open work or work under review to `InProgress`. `request_review` moves work in progress to `InReview`. Changing the goal during review returns the task to `Open`.
-- `complete` requires all required children and prerequisites to be complete. `cancel` can stop any unfinished task. Neither requires a run or file. Completed and cancelled tasks remain readable but cannot be edited or reopened.
+- `complete` requires all required children and prerequisites to be complete. `complete` and `cancel` do not require a run or file for ordinary manual work. Resolve active attempts first. Tasks requiring evidence must instead accept a matching successful attempt. Completed and cancelled tasks remain readable but cannot be edited or reopened.
 - Match `Error::StaleRevision` to read the latest task and reconsider your edit. Do not blindly replace a rejected revision with the current one. Invalid IDs, missing tasks, closed tasks, and invalid transitions have distinct errors.
 
 ## Hand work to another participant
@@ -84,6 +84,50 @@ Run `cargo run --locked --example handoff` for an example that follows the chang
 To compare inputs across a handoff, capture `task.basis(Input::Goal)` or `task.basis(Input::Assignee)` before doing work. Call `work.get(id)?.version_for(basis)` on a fresh read to obtain the current version or `Error::OutdatedInput`. Changing the goal or required links invalidates both bases and ends an ongoing review. Only the assignee-bound form also rejects reassignment, even if the original assignee returns. This comparison is not a completion or an access grant. The host must still check changes to data it owns.
 
 `ExternalRef::new(source, key)` preserves two nonblank opaque strings. Use `execute(Command::Attach(version, &reference))` or `Command::Detach` to manage `task.references`. These identifiers are visible to task readers; do not embed secrets. References do not fetch data, grant access, or change the goal basis.
+
+## Delegate read-only work to an existing program
+
+Operis records the delegation; **the host runs the program**. No operation here sends data to a service, executes a command string or authorizes external writes. Use trusted, non-mutating programs only. `operation` is the host's descriptive name for the work, not a script. Run `cargo run --locked --example delegated_work` for the two-participant example.
+
+```rust
+use operis::{Command, CommandId, Execution, ExternalRef, Input, Operis, Outcome, Output, RequestId, RunId};
+
+fn main() -> Result<(), operis::Error> {
+    let mut work = Operis::memory();
+    let task = work.create("Check the report")?;
+    let request = Execution::Request {
+        operation: "count-sections".into(),
+        executor: work.actor(),
+        input: Input::Goal,
+        materials: vec![],
+    };
+    let requested = work.execute(Command::Execution(task, &request))?;
+    let claim = Execution::Claim(RequestId(requested));
+    let claim_key = CommandId::new();
+    let claimed = work.submit(claim_key, Command::Execution(requested, &claim))?;
+    let run = RunId(claimed);
+    let id = ExternalRef::new("counter", &run.to_string())?;
+    let accepted = work.execute(Command::Execution(claimed, &Execution::Connect(run, id)))?;
+    let outcome = Outcome::Succeeded {
+        output: Some(Output::Count(2)), artifact: None, evidence: None,
+    };
+    let reported = work.execute(Command::Execution(accepted, &Execution::Report(run, outcome)))?;
+    assert!(work.executions(task.id)?.is_current(run)?);
+    // A separate decision after review, not a side effect of reporting success.
+    work.execute(Command::Execution(reported, &Execution::Accept(run)))?;
+    Ok(())
+}
+```
+
+Use the same `Command::Execution` actions with `SqliteSession::submit(...).await` to persist each step. Keep each logical command key and its original inputs before submitting. The version returned by `Request` identifies the delegation; the version returned by each `Claim` identifies one attempt. Use a fresh task version for each new change, not a stale claim receipt. `executions(id)` returns a scoped snapshot of requests, attempts, active ownership and results separately from task lists. Only store data suitable for all task readers, never credentials or raw diagnostics.
+
+### Delivery and recovery
+
+- A direct editor requests work from a designated editor. Only that executor can claim, connect and report. Intermediary sessions cannot submit execution actions. At claim time the requester must still have edit access, prerequisites must be complete and inputs current. Several requests may exist but only one run can be active per task.
+- After claim, use the `RunId` string as a correlation key **before** delivery. An active run without an external ID might already have been accepted. A replayed claim is not an instruction to dispatch again. Query the program by that key; if acceptance is unknown, keep the attempt open. Only report `NotDelivered` when the host has proof. A timeout, lost response or dropped future is not proof.
+- `Connect` binds a confirmed external source/key to one run across the workspace. Reconnect by reading the same run, not by claiming another. Report `Failed` or `Succeeded` only after connection. Failure or proven non-delivery permits an explicit new claim for the same request. A completed request cannot run again. An owner or requester can cancel a pending or connected request locally; cancellation does not stop an external program. Unknown delivery must be reconciled first.
+- Success can have no value, a count, flag or text, with an independent optional artifact reference and evidence class. A result never automatically closes the task. `RequireEvidence(Some(class))` makes explicit acceptance of a matching current success mandatory. The host vouches for the evidence; Operis checks identity, class, input freshness and completion requirements, not the truth of the result.
+- `Input::Goal` survives a handoff. Use `Input::Assignee` for account-dependent work. Select attached references through `materials` and notify Operis with `MaterialChanged` when the host's data changes. Detaching a selected input also invalidates it. New goals, required links or evidence requirements invalidate old results without erasing them. `is_current` checks inputs, not success or authority. Acceptance checks again at commit time.
 
 ## Page through visible tasks
 
@@ -142,13 +186,13 @@ fn main() -> Result<(), operis::Error> {
 
 ```
 
-- Supply an application-owned file path in an existing directory. An empty file initializes a workspace. Reopening the same file restores the local actor, registered participants, permissions, tasks, history, links and receipts. Protect the file like application data: a process with direct file access is outside the session boundary. This is not encryption or a backup/import facility. Other application files and unknown format versions are rejected; no automatic conversion is provided.
+- Supply an application-owned file path in an existing directory. An empty file initializes a workspace. Reopening the same file restores the local actor, registered participants, permissions, tasks, history, links and receipts. Protect the file like application data: a process with direct file access is outside the session boundary. This is not encryption or a backup/import facility. Opening an Operis format 1 file adds execution and external binding tables transactionally, upgrading it to format 2. Older builds cannot open the upgraded file. Back up important data before upgrading. Other application files and unknown format versions are rejected.
 - `db.local()` selects the original local actor. The host can also await `register_actor`, `set_access`, `session` and `via_agent`. Persist the displayed actor ID with the host's authenticated mapping and parse it as `ActorId` when reconnecting. An ID by itself never authenticates a caller.
-- `SqliteSession` returns owned results from `get`, `history`, `relations`, `blockers` and `page`. Use `submit` with an explicit key for every durable task command. Retain the key and input before submitting, including across host restarts. A receipt records a fingerprint and the committed task version, not the old goal body. There is no automatic expiry or deletion. Plan for file growth.
+- `SqliteSession` returns owned results from `get`, `history`, `executions`, `relations`, `blockers` and `page`. Use `submit` with an explicit key for every durable task command. Retain the key and input before submitting, including across host restarts. A receipt records a fingerprint and the committed task version, not the old goal body. There is no automatic expiry or deletion. Plan for file growth.
 - A dedicated thread per open connection handles SQLite I/O. Writers reserve the transaction before checking access, retries or revisions. Task changes, history, initial access and the receipt commit together. Independent connections coordinate through SQLite. A busy writer may cause `Error::Storage` before commit after a five-second lock wait. `Error::InvalidStore` indicates unsupported or inconsistent data. Do not discard the original file.
 - If a task submission returns `Error::OutcomeUnknown`, or its future is dropped after dispatch, the change may have committed. Retry the **same** `CommandId` and input with current read access; never assume it failed or generate a replacement key. Host administration calls have no command receipts. `close` closes that connection and its sessions. Other connections are independent.
 
-There is no identity provider, external execution, scheduling or automatic task processing yet.
+There is no identity provider, built-in executor, external write authorization, scheduling or automatic task processing yet.
 
 ## Longer-term design goals
 

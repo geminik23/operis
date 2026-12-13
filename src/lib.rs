@@ -14,6 +14,7 @@
 //! ```
 
 mod error;
+mod execution;
 mod id;
 mod page;
 mod relations;
@@ -23,6 +24,7 @@ mod store;
 mod task;
 
 pub use error::Error;
+pub use execution::{Execution, Executions, Outcome, Output, Request, RequestId, Run, RunId};
 pub use id::{ActorId, CommandId, TaskId};
 pub use page::{Cursor, Page};
 pub use relations::{Blockers, ExternalRef, Relation, RelationKind};
@@ -124,6 +126,11 @@ macro_rules! work_api {
         /// Read confirmed changes in increasing revision order.
         pub fn history(&self, id: TaskId) -> Result<&[HistoryEntry], Error> {
             Ok(&self.store.read(self.caller, id)?.history)
+        }
+
+        /// Read requests and results with freshness evaluated against the same task snapshot.
+        pub fn executions(&self, id: TaskId) -> Result<Executions, Error> {
+            self.store.executions(self.caller, id)
         }
 
         /// Outgoing links whose endpoints are both visible.

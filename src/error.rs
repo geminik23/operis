@@ -32,6 +32,11 @@ pub enum Error {
     NotLinked,
     Cycle,
     Blocked,
+    ActiveRun,
+    NotOwner,
+    InvalidExecution,
+    ExternalIdConflict,
+    EvidenceRequired,
     /// Read the latest task and reconsider the change before submitting a new intent.
     StaleRevision {
         current: u64,
@@ -69,6 +74,11 @@ impl fmt::Display for Error {
             Self::NotLinked => f.write_str("link not found"),
             Self::Cycle => f.write_str("relation would create a cycle"),
             Self::Blocked => f.write_str("unfinished requirements prevent completion"),
+            Self::ActiveRun => f.write_str("resolve the active attempt first"),
+            Self::NotOwner => f.write_str("not authorized for this execution"),
+            Self::InvalidExecution => f.write_str("invalid execution input or transition"),
+            Self::ExternalIdConflict => f.write_str("external execution is already bound"),
+            Self::EvidenceRequired => f.write_str("matching current evidence is required"),
             Self::StaleRevision { current } => {
                 write!(f, "stale task revision; current revision is {current}")
             }
