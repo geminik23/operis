@@ -1,5 +1,6 @@
 use crate::{
-    ActorId, Error, Execution, ExternalRef, Relation, RelationKind, RequestId, RunId, TaskId,
+    ActorId, Error, Execution, ExternalRef, Policy, Relation, RelationKind, RequestId, RunId,
+    TaskId,
 };
 use std::time::SystemTime;
 
@@ -86,6 +87,15 @@ pub enum Change {
     Reported(RunId),
     RequestCancelled(RequestId),
     Accepted(RunId),
+    PermissionGranted,
+    PermissionRevoked,
+    DelegatedChange,
+    Disclosure,
+    Proposed,
+    Approved,
+    EffectReserved,
+    EffectConfirmed,
+    EffectNotStarted,
 }
 
 /// A committed fact, ordered by revision rather than wall clock time.
@@ -119,6 +129,8 @@ pub enum Command<'a> {
     Detach(TaskVersion, &'a ExternalRef),
     /// Record a host-managed, read-only execution step. This never invokes a program.
     Execution(TaskVersion, &'a Execution),
+    /// A reviewed change or host-reported effect, never an external call.
+    Policy(TaskVersion, &'a Policy),
 }
 
 impl Command<'_> {
@@ -142,7 +154,8 @@ impl Command<'_> {
             | Self::Unlink(v, _)
             | Self::Attach(v, _)
             | Self::Detach(v, _)
-            | Self::Execution(v, _) => Some(v),
+            | Self::Execution(v, _)
+            | Self::Policy(v, _) => Some(v),
         }
     }
 
@@ -167,6 +180,7 @@ impl Command<'_> {
             Self::Attach(..) => Change::ReferenceAttached,
             Self::Detach(..) => Change::ReferenceDetached,
             Self::Execution(_, action) => action.change(),
+            Self::Policy(_, action) => action.change(),
         }
     }
 }
@@ -229,6 +243,14 @@ impl Task {
     }
 
     pub(crate) fn apply(&mut self, command: Command<'_>, now: SystemTime) -> Result<(), Error> {
+        self.stage(command)?;
+        self.version.revision += 1;
+        self.updated_at = now;
+        Ok(())
+    }
+
+    // A reviewed batch stages all changes on one copy and commits one revision.
+    pub(crate) fn stage(&mut self, command: Command<'_>) -> Result<(), Error> {
         use TaskStatus::*;
         let next = self.version.revision + 1;
         match command {
@@ -283,15 +305,18 @@ impl Task {
             Command::Complete(_) | Command::Execution(_, Execution::Accept(_)) => {
                 self.status = Completed
             }
-            Command::Execution(..) => {}
+            Command::Execution(..) | Command::Policy(..) => {}
             Command::Cancel(_) => self.status = Cancelled,
             _ => return Err(Error::InvalidTransition(self.status)),
         }
-        if self.definition_at == next && self.status == InReview {
+        // Only the step changing the definition invalidates review, not a later explicit review step.
+        let changes_definition = matches!(
+            command,
+            Command::UpdateGoal(..) | Command::Execution(_, Execution::RequireEvidence(_))
+        ) || command.relation().is_some_and(Relation::required);
+        if self.status == InReview && changes_definition {
             self.status = Open;
         }
-        self.version.revision = next;
-        self.updated_at = now;
         Ok(())
     }
 }

@@ -308,11 +308,34 @@ fn handoffs_relations_and_caller_bound_receipts_persist() -> Result<(), Error> {
             .await?;
         let reference = ExternalRef::new("ticket", " T ")?;
         let key = CommandId::new();
-        let attach = Command::Attach(source, &reference);
+
         for participant in [actor, agent] {
             db.set_access(source.id, participant, Some(Access::Edit))
                 .await?;
         }
+        use operis::{Edit, Grant, GrantId, Permission, Policy, Step, Usage};
+        let edit = Edit::Attach(reference.clone());
+        let issued = db
+            .local()
+            .submit(
+                CommandId::new(),
+                Command::Policy(
+                    source,
+                    &Policy::Grant(Grant {
+                        principal: actor,
+                        agent: Some(agent),
+                        permission: Permission::Change(edit.clone()),
+                        usage: Usage::Once,
+                        expires_at: None,
+                    }),
+                ),
+            )
+            .await?;
+        let action = Policy::Change(Step {
+            grant: GrantId(issued),
+            edit,
+        });
+        let attach = Command::Policy(issued, &action);
         let via = db.via_agent(actor, agent).await?;
         let linked = via.submit(key, attach).await?;
         let basis = via.get(source.id).await?.basis(Input::Assignee)?;
@@ -335,6 +358,13 @@ fn handoffs_relations_and_caller_bound_receipts_persist() -> Result<(), Error> {
         assert!(via.blockers(source.id).await?.restricted);
         assert_eq!(
             via.submit(CommandId::new(), Command::Complete(linked))
+                .await,
+            Err(Error::PermissionDenied)
+        );
+        assert_eq!(
+            db.session(actor)
+                .await?
+                .submit(CommandId::new(), Command::Complete(linked))
                 .await,
             Err(Error::Blocked)
         );

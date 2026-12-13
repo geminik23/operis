@@ -17,7 +17,7 @@ fn upgrading_manual_work_and_competing_claims_preserve_one_owner() -> Result<(),
         let t = db.local().submit(key, Command::Create("Existing")).await?;
         db.close().await?;
         // Reconstruct the previous on-disk shape without keeping a second library build.
-        Connection::open(&file).unwrap().execute_batch("DROP TABLE bindings; DROP TABLE executions; UPDATE tasks SET body=json_remove(body, '$.required_evidence'); PRAGMA user_version=1;").unwrap();
+        Connection::open(&file).unwrap().execute_batch("DROP TABLE uncertain; DROP TABLE policies; DROP TABLE bindings; DROP TABLE executions; UPDATE tasks SET body=json_remove(body, '$.required_evidence'); PRAGMA user_version=1;").unwrap();
         let a = Sqlite::open(&file).await?;
         let b = Sqlite::open(&file).await?;
         assert_eq!(a.local().submit(key, Command::Create("Existing")).await?, t);

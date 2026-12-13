@@ -2,7 +2,7 @@
 
 A Rust SDK for tracking and coordinating work across people, software, and AI agents.
 
-**Status:** Early development. This checkout supports manual tasks, scoped handoffs, relationships and host-reported execution results in memory or in an optional SQLite file. The API and storage format are experimental.
+**Status:** Early development. This checkout supports manual tasks, scoped handoffs, relationships, host-reported results and reviewed effects in memory or in an optional SQLite file. The API and storage format are experimental.
 
 ## Work continues beyond a single execution
 
@@ -37,7 +37,7 @@ A `TaskVersion` pairs a task ID with the revision you observed. Pass it to mutat
 
 - `create` starts a distinct `Open` task at revision 1. Goals are trimmed. Blank goals and edits that leave the goal unchanged are rejected.
 - `start` moves open work or work under review to `InProgress`. `request_review` moves work in progress to `InReview`. Changing the goal during review returns the task to `Open`.
-- `complete` requires all required children and prerequisites to be complete. `complete` and `cancel` do not require a run or file for ordinary manual work. Resolve active attempts first. Tasks requiring evidence must instead accept a matching successful attempt. Completed and cancelled tasks remain readable but cannot be edited or reopened.
+- `complete` requires all required children and prerequisites to be complete. `complete` and `cancel` do not require a run or file for ordinary manual work. Resolve active attempts first. Tasks requiring evidence must instead accept a matching successful attempt. Completed and cancelled tasks remain readable but cannot be edited or reopened. Revocation, separately authorized disclosure and reconciliation of an existing effect remain possible.
 - Match `Error::StaleRevision` to read the latest task and reconsider your edit. Do not blindly replace a rejected revision with the current one. Invalid IDs, missing tasks, closed tasks, and invalid transitions have distinct errors.
 
 ## Hand work to another participant
@@ -75,7 +75,7 @@ Run `cargo run --locked --example handoff` for an example that follows the chang
 
 - A direct session can create work. Only its creator starts with edit access, even if another participant owns the host. `Access::Read` permits inspection, and `Access::Edit` also permits task changes. The host controls access separately from task revisions. Call `set_access(id, actor, None)` to revoke future access. Previously copied data cannot be recalled.
 - `list()` returns visible tasks in unspecified order. `get`, `history`, `relations`, `blockers`, changes and retries check current visibility. Hidden tasks return `Error::NotFound`. A visible but read-only task rejects changes with `Error::ReadOnly`.
-- `via_agent(principal, agent)` uses the intersection of both participants' rights on existing tasks. It cannot create work. History distinguishes the principal, intermediary and assignee. This does not run an agent, identify an external executor, or authorize external effects.
+- `via_agent(principal, agent)` uses the intersection of both participants' rights on existing tasks. It cannot create work, submit ordinary edits directly, inspect the full execution log, issue grants, approve proposals or dispatch effects. **Breaking change:** `Access::Edit` alone no longer enables mediated edits. Use a granted `Policy::Change` or a reviewed proposal. Direct manual sessions are unchanged. The host must never let tool inputs select the principal, intermediary, issuer or approver.
 
 ### Requirements, inputs and references
 
@@ -129,6 +129,45 @@ Use the same `Command::Execution` actions with `SqliteSession::submit(...).await
 - Success can have no value, a count, flag or text, with an independent optional artifact reference and evidence class. A result never automatically closes the task. `RequireEvidence(Some(class))` makes explicit acceptance of a matching current success mandatory. The host vouches for the evidence; Operis checks identity, class, input freshness and completion requirements, not the truth of the result.
 - `Input::Goal` survives a handoff. Use `Input::Assignee` for account-dependent work. Select attached references through `materials` and notify Operis with `MaterialChanged` when the host's data changes. Detaching a selected input also invalidates it. New goals, required links or evidence requirements invalidate old results without erasing them. `is_current` checks inputs, not success or authority. Acceptance checks again at commit time.
 
+## Review changes and track external effects
+
+Operis records decisions. The trusted host authenticates the caller, shows the actual proposed steps and destination to the user, obtains consent, and owns all provider I/O. Never expose the direct creator session or translate an untrusted approval flag into an approval command. The library cannot stop a host from bypassing it.
+
+Run `cargo run --locked --example review` for a simulated external effect. No network, model or service credentials are needed. Use SQLite for recovery across restarts; memory alone cannot protect a real send after process exit.
+
+```rust
+use operis::{Access, Command, Edit, Grant, GrantId, Operis, Permission, Policy, Step, Usage};
+
+fn main() -> Result<(), operis::Error> {
+    let mut work = Operis::memory();
+    let user = work.actor();
+    let agent = work.register_actor();
+    let task = work.create("Review totals")?;
+    work.set_access(task.id, agent, Some(Access::Edit))?;
+    let grant = Grant {
+        principal: user, agent: Some(agent),
+        permission: Permission::Change(Edit::Start),
+        usage: Usage::Once, expires_at: None,
+    };
+    let issued = work.execute(Command::Policy(task, &Policy::Grant(grant)))?;
+    let change = Policy::Change(Step { grant: GrantId(issued), edit: Edit::Start });
+    work.via_agent(user, agent)?.execute(Command::Policy(issued, &change))?;
+    Ok(())
+}
+```
+
+- The direct task creator with edit access issues and revokes grants. Each binds the task, principal, optional intermediary and exact change, disclosure or external effect. `Once` covers one committed use; `Persistent` permits new matching uses until expiry or revocation. Neither bypasses current task access. A host can prompt for each use or use an existing setting. An effect still requires explicit review for each new request.
+- A `Proposal` contains ordered, granted edits on one source task and optionally one effect. `preview` checks without saving or consuming. `Policy::Propose` records the proposer and a fingerprint, not the raw arguments. Keep the exact proposal in the host. One pending proposal per task is supported; a new proposal replaces the previous one. The creator submits `Policy::Approve` against the returned version with exactly the reviewed proposal. The batch, grant use, history and approval commit together. A changed source or linked target, reordered step or changed operation, contract, destination or bytes requires fresh review. Ordinary changes that become part of the task, such as its new goal, remain visible to task readers.
+- `disclose(key, version, &disclosure)` releases only the selected successful run's output to the host, not its artifact, external ID or evidence. A `Permission::Disclose` must match that run and the verified destination. The host must route the value only to that destination. Never send an entire task, history or execution log to a model. Direct task readers still see local execution details; local visibility is not permission to transmit them.
+- `review(id)` provides redacted pending, re-review and effect states for the creator and relevant participants. It is not a grant. Grant and policy changes advance the task revision. `Execution::Accept` completes work, **not** an external authorization.
+
+### Before and after a provider call
+
+1. Supply stable canonical operation and destination identifiers, exact content bytes and a contract describing actual semantics, not just a version. A workspace blocks another unresolved send of the same operation, target and content even under a different task, grant or contract label. The host must normalize aliases. Only fingerprints of these arguments are persisted, not encrypted payloads.
+2. The original principal, without the intermediary, submits `Policy::Begin` against the approval and current revision. Only a **new successful reservation** permits one dispatch. Operis rechecks access, expiry, the original grant, contract, linked targets and requirements. It records `Unknown` before returning the attempt version. Never send on an error, a lost reply or a replay. Check `review` and reconcile with the provider instead.
+3. The creator or original principal with edit access records `Policy::Resolve` against the original attempt. Use `Confirmed` only with proof of success, `NotStarted` only with proof the action never started. If unsure, leave it unknown. Counters, logs, timeouts and cancellation are not proof. A proven non-start allows a fresh reservation under the same unchanged and still-authorized approval. A new request cannot borrow that consumed grant.
+4. Local cancellation does not erase an unresolved effect. Reconciliation remains possible without reopening or resending the cancelled task. Local transactions do not provide exactly-once execution in another system.
+
 ## Page through visible tasks
 
 Use `work.page(20, None)?` in memory or `session.page(20, None).await?` with SQLite. `Page` contains owned `items`, `total` before pagination, and an optional `next` cursor. Pass `page.next.as_ref()` only when `next` is present. A limit outside 1 to 100 is rejected. Visibility is applied before counting, ordering by goal then task ID, and limiting. Each call reads a fresh view: permissions are rechecked and concurrent edits may move items between pages. Restart from the first page for a fresh traversal.
@@ -155,7 +194,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-An exact retry by the same principal and intermediary with current read access returns the originally committed version, not a historical task body or the latest state. Command IDs are workspace-wide. Changing the caller or input (including the assignment, related task, reference, revision or trimmed goal) conflicts with a committed key. Access checks may reject a request before comparing inputs. A rejected command does not reserve its key. Keep the displayed task and command ID strings intact when passing them to another part of the application.
+An exact retry by the same principal and intermediary with current read access normally returns the originally committed version, not a historical task body or the latest state. Two exceptions prevent duplicate release: replaying `Begin` requires reconciliation and replaying `disclose` does not return the output again. Command IDs are workspace-wide. Changing the caller or input (including the assignment, related task, reference, revision or trimmed goal) conflicts with a committed key. Access checks may reject a request before comparing inputs. A rejected command does not reserve its key. Keep the displayed task and command ID strings intact when passing them to another part of the application.
 
 **Memory lifetime:** Each `Operis::memory()` creates a new local actor and an empty workspace. Tasks, history, and explicit command receipts grow with accepted changes and are lost when the workspace is dropped. Reusing an ID in a new workspace does not restore or deduplicate anything.
 
@@ -186,13 +225,13 @@ fn main() -> Result<(), operis::Error> {
 
 ```
 
-- Supply an application-owned file path in an existing directory. An empty file initializes a workspace. Reopening the same file restores the local actor, registered participants, permissions, tasks, history, links and receipts. Protect the file like application data: a process with direct file access is outside the session boundary. This is not encryption or a backup/import facility. Opening an Operis format 1 file adds execution and external binding tables transactionally, upgrading it to format 2. Older builds cannot open the upgraded file. Back up important data before upgrading. Other application files and unknown format versions are rejected.
+- Supply an application-owned file path in an existing directory. An empty file initializes a workspace. Reopening the same file restores the local actor, registered participants, permissions, tasks, history, links and receipts. Protect the file like application data: a process with direct file access is outside the session boundary. This is not encryption or a backup/import facility. Opening an Operis format 1 or 2 file transactionally adds the missing execution, permission ledger and unresolved effect tables, upgrading it to format 3. Older builds cannot open the upgraded file. Back up important data before upgrading. Other application files and unknown format versions are rejected.
 - `db.local()` selects the original local actor. The host can also await `register_actor`, `set_access`, `session` and `via_agent`. Persist the displayed actor ID with the host's authenticated mapping and parse it as `ActorId` when reconnecting. An ID by itself never authenticates a caller.
 - `SqliteSession` returns owned results from `get`, `history`, `executions`, `relations`, `blockers` and `page`. Use `submit` with an explicit key for every durable task command. Retain the key and input before submitting, including across host restarts. A receipt records a fingerprint and the committed task version, not the old goal body. There is no automatic expiry or deletion. Plan for file growth.
 - A dedicated thread per open connection handles SQLite I/O. Writers reserve the transaction before checking access, retries or revisions. Task changes, history, initial access and the receipt commit together. Independent connections coordinate through SQLite. A busy writer may cause `Error::Storage` before commit after a five-second lock wait. `Error::InvalidStore` indicates unsupported or inconsistent data. Do not discard the original file.
 - If a task submission returns `Error::OutcomeUnknown`, or its future is dropped after dispatch, the change may have committed. Retry the **same** `CommandId` and input with current read access; never assume it failed or generate a replacement key. Host administration calls have no command receipts. `close` closes that connection and its sessions. Other connections are independent.
 
-There is no identity provider, built-in executor, external write authorization, scheduling or automatic task processing yet.
+There is no identity provider, built-in executor, provider connector, scheduling or automatic task processing yet.
 
 ## Longer-term design goals
 

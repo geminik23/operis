@@ -17,6 +17,7 @@ mod error;
 mod execution;
 mod id;
 mod page;
+mod policy;
 mod relations;
 #[cfg(feature = "sqlite")]
 mod sqlite;
@@ -27,6 +28,10 @@ pub use error::Error;
 pub use execution::{Execution, Executions, Outcome, Output, Request, RequestId, Run, RunId};
 pub use id::{ActorId, CommandId, TaskId};
 pub use page::{Cursor, Page};
+pub use policy::{
+    Disclosure, Edit, Effect, EffectState, EffectView, Grant, GrantId, Permission, Policy,
+    Proposal, Resolution, Review, ReviewState, Step, Usage,
+};
 pub use relations::{Blockers, ExternalRef, Relation, RelationKind};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{Sqlite, SqliteSession};
@@ -100,7 +105,7 @@ impl Operis {
     }
 }
 
-// Both handles expose identical operations; only the owning handle controls identity and grants.
+// Only the host handle selects authenticated identities and manages task access.
 macro_rules! work_api {
     () => {
         /// The authenticated principal attributed to changes on this handle.
@@ -131,6 +136,26 @@ macro_rules! work_api {
         /// Read requests and results with freshness evaluated against the same task snapshot.
         pub fn executions(&self, id: TaskId) -> Result<Executions, Error> {
             self.store.executions(self.caller, id)
+        }
+
+        /// Validate a proposal against current permissions without recording it or consuming a grant.
+        pub fn preview(&self, version: TaskVersion, proposal: &Proposal) -> Result<(), Error> {
+            self.store.preview(self.caller, version, proposal)
+        }
+
+        /// Read scoped review and reconciliation states without the proposed arguments.
+        pub fn review(&self, id: TaskId) -> Result<Review, Error> {
+            self.store.review(self.caller, id)
+        }
+
+        /// Release only the selected output to a host that has verified the destination.
+        pub fn disclose(
+            &mut self,
+            key: CommandId,
+            version: TaskVersion,
+            disclosure: &Disclosure,
+        ) -> Result<Output, Error> {
+            self.store.disclose(self.caller, key, version, disclosure)
         }
 
         /// Outgoing links whose endpoints are both visible.
@@ -207,6 +232,7 @@ macro_rules! work_api {
 
         /// Submit a change with a caller-held retry key. Rejected calls do not reserve the key.
         /// A matching caller with current read access can recover the original receipt until the workspace is dropped.
+        /// Replaying a dispatch reservation requires reconciliation instead of returning permission to send again.
         pub fn submit(
             &mut self,
             id: CommandId,

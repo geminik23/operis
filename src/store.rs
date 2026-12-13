@@ -1,6 +1,8 @@
 use crate::{
-    Access, ActorId, Blockers, Change, Command, CommandId, Cursor, Error, Execution, Executions,
-    ExternalRef, HistoryEntry, Page, Relation, Task, TaskId, TaskStatus, TaskVersion,
+    Access, ActorId, Blockers, Change, Command, CommandId, Cursor, Disclosure, Error, Execution,
+    Executions, ExternalRef, HistoryEntry, Output, Page, Policy, Proposal, Relation, Review, Task,
+    TaskId, TaskStatus, TaskVersion,
+    policy::{Ledger, ReviewContext},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -19,6 +21,7 @@ pub(crate) struct Record {
     pub history: Vec<HistoryEntry>,
     links: Vec<Relation>,
     executions: Executions,
+    ledger: Ledger,
     access: HashMap<ActorId, Access>,
 }
 
@@ -44,6 +47,7 @@ impl Intent {
                 Some(hash.finalize())
             }
             Command::Execution(_, action) => Some(blake3::Hash::from(action.fingerprint())),
+            Command::Policy(_, action) => Some(blake3::Hash::from(action.fingerprint())),
             _ => command.goal().map(|goal| blake3::hash(goal.as_bytes())),
         };
         Self {
@@ -57,7 +61,52 @@ impl Intent {
 }
 
 // Each operation sees one consistent view. A writer owns it through receipt publication.
-pub(crate) trait Storage {
+pub(crate) trait Storage: Sized {
+    fn ledger(&self, id: TaskId) -> Result<Ledger, Error>;
+    fn uncertain(&self, identity: [u8; 32]) -> Result<bool, Error>;
+
+    fn review(&self, caller: Caller, id: TaskId) -> Result<Review, Error> {
+        self.permission(caller, id)?;
+        self.ledger(id)?.view(self, &self.task(id)?, caller)
+    }
+
+    fn preview(
+        &self,
+        caller: Caller,
+        version: TaskVersion,
+        proposal: &Proposal,
+    ) -> Result<(), Error> {
+        if self.permission(caller, version.id)? != Access::Edit {
+            return Err(Error::ReadOnly);
+        }
+        let mut task = self.task(version.id)?;
+        task.check_edit(version.revision)?;
+        ReviewContext {
+            store: self,
+            caller,
+            task: &mut task,
+            links: &mut self.links(version.id)?,
+            ledger: &mut self.ledger(version.id)?,
+            now: SystemTime::now(),
+        }
+        .preview(caller, proposal)
+    }
+
+    fn disclose(
+        &mut self,
+        caller: Caller,
+        key: CommandId,
+        version: TaskVersion,
+        d: &Disclosure,
+    ) -> Result<Output, Error> {
+        self.commit(
+            caller,
+            Some(key),
+            Command::Policy(version, &Policy::Disclose(d.clone())),
+        )?
+        .1
+        .ok_or(Error::PermissionDenied)
+    }
     fn check_actor(&self, actor: ActorId) -> Result<(), Error>;
     fn access(&self, id: TaskId, actor: ActorId) -> Result<Option<Access>, Error>;
     fn task(&self, id: TaskId) -> Result<Task, Error>;
@@ -67,6 +116,9 @@ pub(crate) trait Storage {
     fn external_bound(&self, reference: &ExternalRef) -> Result<bool, Error>;
     fn executions(&self, caller: Caller, id: TaskId) -> Result<Executions, Error> {
         self.permission(caller, id)?;
+        if caller.agent.is_some() {
+            return Err(Error::PermissionDenied);
+        }
         let mut log = self.execution_log(id)?;
         log.refresh(&self.task(id)?);
         Ok(log)
@@ -78,6 +130,7 @@ pub(crate) trait Storage {
         event: HistoryEntry,
         receipt: Option<(CommandId, Intent)>,
         executions: Option<Executions>,
+        ledger: Option<Ledger>,
     ) -> Result<(), Error>;
 
     fn permission(&self, caller: Caller, id: TaskId) -> Result<Access, Error> {
@@ -147,12 +200,59 @@ pub(crate) trait Storage {
         Ok(false)
     }
 
+    fn validate_edit(
+        &self,
+        id: TaskId,
+        links: &mut Vec<Relation>,
+        command: Command<'_>,
+    ) -> Result<(), Error> {
+        match command {
+            Command::Assign(_, Some(actor)) => self.check_actor(actor)?,
+            Command::Link(_, link) => {
+                if links
+                    .iter()
+                    .any(|e| e.target == link.target && e.child() == link.child())
+                {
+                    return Err(Error::AlreadyLinked);
+                }
+                if (link.child() && self.reaches(link.target, id, Relation::child)?)
+                    || (link.required() && self.reaches(link.target, id, Relation::required)?)
+                {
+                    return Err(Error::Cycle);
+                }
+                links.push(link);
+            }
+            Command::Unlink(_, link) => {
+                let i = links
+                    .iter()
+                    .position(|e| *e == link)
+                    .ok_or(Error::NotLinked)?;
+                links.remove(i);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn submit(
         &mut self,
         caller: Caller,
         key: Option<CommandId>,
         command: Command<'_>,
     ) -> Result<TaskVersion, Error> {
+        if matches!(command, Command::Policy(_, Policy::Disclose(_))) {
+            return Err(Error::PermissionDenied);
+        }
+        self.commit(caller, key, command)
+            .map(|(version, _)| version)
+    }
+
+    fn commit(
+        &mut self,
+        caller: Caller,
+        key: Option<CommandId>,
+        command: Command<'_>,
+    ) -> Result<(TaskVersion, Option<Output>), Error> {
         // Recheck visibility before replay, but check stale revisions only for new changes.
         let target = command.target();
         let access = target.map(|v| self.permission(caller, v.id)).transpose()?;
@@ -162,6 +262,11 @@ pub(crate) trait Storage {
         if let Some(link) = command.relation() {
             self.permission(caller, link.target)?;
         }
+        if let Command::Policy(_, action) = command {
+            for related in action.targets() {
+                self.permission(caller, related.id)?;
+            }
+        }
         let pending = key.map(|id| (id, Intent::new(caller, command)));
         if let Some((id, intent)) = &pending
             && let Some((previous, version)) = self.receipt(*id)?
@@ -170,44 +275,63 @@ pub(crate) trait Storage {
                 return Err(Error::CommandConflict);
             }
             self.permission(caller, version.id)?;
-            return if previous == *intent {
-                Ok(version)
-            } else {
-                Err(Error::CommandConflict)
+            if previous != *intent {
+                return Err(Error::CommandConflict);
+            }
+            // A historical receipt is never another dispatch or another release of data.
+            return match command {
+                Command::Policy(_, Policy::Begin { .. }) => Err(Error::ReconciliationRequired),
+                Command::Policy(_, Policy::Disclose(_)) => Err(Error::PermissionDenied),
+                _ => Ok((version, None)),
             };
         }
         let now = SystemTime::now();
         let mut executions = None;
+        let mut ledger = None;
+        let mut disclosed = None;
         let (task, links) = if let Some(version) = target {
-            if access != Some(Access::Edit) {
+            if access != Some(Access::Edit)
+                && !matches!(command, Command::Policy(_, Policy::Disclose(_)))
+            {
                 return Err(Error::ReadOnly);
             }
             let id = version.id;
             let mut task = self.task(id)?;
-            task.check_edit(version.revision)?;
-            let mut links = self.links(id)?;
-            match command {
-                Command::Assign(_, Some(actor)) => self.check_actor(actor)?,
-                Command::Link(_, link) => {
-                    if links
-                        .iter()
-                        .any(|e| e.target == link.target && e.child() == link.child())
-                    {
-                        return Err(Error::AlreadyLinked);
-                    }
-                    if (link.child() && self.reaches(link.target, id, Relation::child)?)
-                        || (link.required() && self.reaches(link.target, id, Relation::required)?)
-                    {
-                        return Err(Error::Cycle);
-                    }
-                    links.push(link);
+            if matches!(
+                command,
+                Command::Policy(
+                    _,
+                    Policy::Resolve { .. } | Policy::Revoke(_) | Policy::Disclose(_)
+                )
+            ) {
+                if task.version != version {
+                    return Err(Error::StaleRevision {
+                        current: task.version.revision,
+                    });
                 }
-                Command::Unlink(_, link) => {
-                    let i = links
-                        .iter()
-                        .position(|e| *e == link)
-                        .ok_or(Error::NotLinked)?;
-                    links.remove(i);
+            } else {
+                task.check_edit(version.revision)?;
+            }
+            if caller.agent.is_some()
+                && !matches!(command, Command::Policy(..) | Command::Execution(..))
+            {
+                return Err(Error::PermissionDenied);
+            }
+            let mut links = self.links(id)?;
+            self.validate_edit(id, &mut links, command)?;
+            match command {
+                Command::Policy(_, action) => {
+                    let mut log = self.ledger(id)?;
+                    disclosed = ReviewContext {
+                        store: self,
+                        caller,
+                        task: &mut task,
+                        links: &mut links,
+                        ledger: &mut log,
+                        now,
+                    }
+                    .apply(action)?;
+                    ledger = Some(log);
                 }
                 Command::Execution(_, action) => {
                     if caller.agent.is_some() {
@@ -263,6 +387,9 @@ pub(crate) trait Storage {
                 command,
                 Command::Complete(_) | Command::Execution(_, Execution::Accept(_))
             ) {
+                if self.ledger(id)?.unknown().next().is_some() {
+                    return Err(Error::ReconciliationRequired);
+                }
                 let blockers = self.blockers(caller, id)?;
                 if blockers.restricted || !blockers.visible.is_empty() {
                     return Err(Error::Blocked);
@@ -288,8 +415,8 @@ pub(crate) trait Storage {
             at: now,
             change: command.change(),
         };
-        self.save(task, links, event, pending, executions)?;
-        Ok(version)
+        self.save(task, links, event, pending, executions, ledger)?;
+        Ok((version, disclosed))
     }
 }
 
@@ -365,6 +492,15 @@ impl Store {
 }
 
 impl Storage for Store {
+    fn ledger(&self, id: TaskId) -> Result<Ledger, Error> {
+        Ok(self.tasks.get(&id).ok_or(Error::NotFound)?.ledger.clone())
+    }
+    fn uncertain(&self, identity: [u8; 32]) -> Result<bool, Error> {
+        Ok(self
+            .tasks
+            .values()
+            .any(|r| r.ledger.unknown().any(|digest| digest == identity)))
+    }
     fn check_actor(&self, actor: ActorId) -> Result<(), Error> {
         if self.actors.contains(&actor) {
             Ok(())
@@ -410,6 +546,7 @@ impl Storage for Store {
         event: HistoryEntry,
         receipt: Option<(CommandId, Intent)>,
         executions: Option<Executions>,
+        ledger: Option<Ledger>,
     ) -> Result<(), Error> {
         let version = task.version;
         if event.change == Change::Created {
@@ -422,6 +559,7 @@ impl Storage for Store {
                 links,
                 history: vec![event],
                 executions: Executions::default(),
+                ledger: Ledger::default(),
                 access: HashMap::from([(event.actor, Access::Edit)]),
             });
         } else {
@@ -429,6 +567,9 @@ impl Storage for Store {
             record.task = task;
             record.links = links;
             record.history.push(event);
+            if let Some(log) = ledger {
+                record.ledger = log;
+            }
             if let Some(log) = executions {
                 record.executions = log;
             }

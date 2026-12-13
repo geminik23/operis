@@ -74,9 +74,29 @@ fn delegation_intersects_rights_and_does_not_overwrite_identity() -> Result<(), 
         Err(Error::ReadOnly)
     );
     work.set_access(task.id, agent, Some(Access::Edit))?;
+    use operis::{Edit, Grant, GrantId, Permission, Policy, Step, Usage};
+    assert_eq!(
+        work.via_agent(caller, agent)?.execute(start),
+        Err(Error::PermissionDenied)
+    );
+    let issued = work.execute(Command::Policy(
+        task,
+        &Policy::Grant(Grant {
+            principal: caller,
+            agent: Some(agent),
+            permission: Permission::Change(Edit::Start),
+            usage: Usage::Once,
+            expires_at: None,
+        }),
+    ))?;
+    let action = Policy::Change(Step {
+        grant: GrantId(issued),
+        edit: Edit::Start,
+    });
+    let start = Command::Policy(issued, &action);
     let id = CommandId::new();
     let next = work.via_agent(caller, agent)?.submit(id, start)?;
-    let entry = work.history(task.id)?[2];
+    let entry = work.history(task.id)?[3];
     assert_eq!(entry.actor, caller);
     assert_eq!(entry.acting_agent, Some(agent));
     assert_eq!(work.get(task.id)?.assignee, Some(work.actor()));

@@ -1,7 +1,8 @@
 //! One durable workspace per SQLite file. The connection thread never runs host callbacks.
 use crate::{
-    Access, ActorId, Blockers, Change, Command, CommandId, Cursor, Error, Executions, ExternalRef,
-    HistoryEntry, Page, Relation, Task, TaskId, TaskVersion,
+    Access, ActorId, Blockers, Change, Command, CommandId, Cursor, Disclosure, Error, Executions,
+    ExternalRef, HistoryEntry, Output, Page, Proposal, Relation, Review, Task, TaskId, TaskVersion,
+    policy::Ledger,
     store::{Caller, Intent, Storage},
 };
 use std::{path::Path, time::Duration};
@@ -73,7 +74,7 @@ fn initialize(conn: &mut rusqlite::Connection) -> Result<ActorId, Error> {
                 .map_err(storage)?;
             local
         }
-        (1330664019, 1 | 2) => {
+        (1330664019, 1..=3) => {
             let id: String = tx
                 .query_row(
                     "SELECT local_actor FROM workspace JOIN actors ON id=local_actor",
@@ -90,6 +91,12 @@ fn initialize(conn: &mut rusqlite::Connection) -> Result<ActorId, Error> {
             CREATE TABLE bindings(source TEXT, external_key TEXT, task TEXT NOT NULL REFERENCES tasks(id), revision INTEGER NOT NULL,
                 PRIMARY KEY(source, external_key), FOREIGN KEY(task, revision) REFERENCES history(task, revision)) WITHOUT ROWID;
             PRAGMA user_version = 2;").map_err(storage)?;
+    }
+    if format < 3 {
+        tx.execute_batch("CREATE TABLE policies(task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), body TEXT NOT NULL);
+            CREATE TABLE uncertain(identity BLOB PRIMARY KEY NOT NULL, task TEXT NOT NULL REFERENCES tasks(id));
+            CREATE INDEX uncertain_task ON uncertain(task);
+            PRAGMA user_version = 3;").map_err(storage)?;
     }
     tx.commit().map_err(|_| Error::OutcomeUnknown)?;
     Ok(local)
@@ -273,6 +280,10 @@ impl SqliteSession {
                 let r = reference.clone();
                 send!(Detach(v, &r))
             }
+            Policy(v, action) => {
+                let action = action.clone();
+                send!(Policy(v, &action))
+            }
             Execution(v, action) => {
                 let action = action.clone();
                 send!(Execution(v, &action))
@@ -285,6 +296,31 @@ impl SqliteSession {
             Link(v, r) => send!(Link(v, r)),
             Unlink(v, r) => send!(Unlink(v, r)),
         }
+    }
+
+    /// Validate without consuming grants or recording a proposal.
+    pub async fn preview(&self, version: TaskVersion, proposal: &Proposal) -> Result<(), Error> {
+        let caller = self.caller;
+        let proposal = proposal.clone();
+        self.read(move |tx| tx.preview(caller, version, &proposal))
+            .await
+    }
+    /// Read scoped status, never raw proposal arguments.
+    pub async fn review(&self, id: TaskId) -> Result<Review, Error> {
+        let caller = self.caller;
+        self.read(move |tx| tx.review(caller, id)).await
+    }
+    /// Release the selected output only after the permission use commits.
+    pub async fn disclose(
+        &self,
+        key: CommandId,
+        version: TaskVersion,
+        disclosure: &Disclosure,
+    ) -> Result<Output, Error> {
+        let caller = self.caller;
+        let disclosure = disclosure.clone();
+        self.write(move |tx| tx.disclose(caller, key, version, &disclosure))
+            .await
     }
 
     pub async fn get(&self, id: TaskId) -> Result<Task, Error> {
@@ -351,6 +387,25 @@ impl SqliteSession {
 }
 
 impl Storage for Transaction<'_> {
+    fn ledger(&self, id: TaskId) -> Result<Ledger, Error> {
+        let body: Option<String> = self
+            .query_row(
+                "SELECT body FROM policies WHERE task=?",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        Ok(body.map(decode).transpose()?.unwrap_or_default())
+    }
+    fn uncertain(&self, identity: [u8; 32]) -> Result<bool, Error> {
+        self.query_row(
+            "SELECT EXISTS(SELECT 1 FROM uncertain WHERE identity=?)",
+            [identity.as_slice()],
+            |r| r.get(0),
+        )
+        .map_err(storage)
+    }
     fn check_actor(&self, actor: ActorId) -> Result<(), Error> {
         if self
             .query_row(
@@ -454,6 +509,7 @@ impl Storage for Transaction<'_> {
         event: HistoryEntry,
         receipt: Option<(CommandId, Intent)>,
         executions: Option<Executions>,
+        ledger: Option<Ledger>,
     ) -> Result<(), Error> {
         let id = task.version.id.to_string();
         let revision = i64::try_from(event.revision).map_err(|_| Error::Storage)?;
@@ -493,6 +549,18 @@ impl Storage for Transaction<'_> {
                 .map_err(storage)?;
             }
             self.execute("INSERT INTO executions VALUES (?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body", params![id,encode(&log)?]).map_err(storage)?;
+        }
+        if let Some(log) = ledger {
+            self.execute("INSERT INTO policies VALUES (?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body",params![id,encode(&log)?]).map_err(storage)?;
+            self.execute("DELETE FROM uncertain WHERE task=?", [&id])
+                .map_err(storage)?;
+            for identity in log.unknown() {
+                self.execute(
+                    "INSERT INTO uncertain VALUES (?,?)",
+                    params![identity.as_slice(), id],
+                )
+                .map_err(storage)?;
+            }
         }
         if let Some((key, intent)) = receipt {
             self.execute(

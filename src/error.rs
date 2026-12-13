@@ -37,6 +37,10 @@ pub enum Error {
     InvalidExecution,
     ExternalIdConflict,
     EvidenceRequired,
+    /// Missing, mismatched, consumed, revoked, or expired permission.
+    PermissionDenied,
+    ReviewRequired,
+    ReconciliationRequired,
     /// Read the latest task and reconsider the change before submitting a new intent.
     StaleRevision {
         current: u64,
@@ -79,6 +83,11 @@ impl fmt::Display for Error {
             Self::InvalidExecution => f.write_str("invalid execution input or transition"),
             Self::ExternalIdConflict => f.write_str("external execution is already bound"),
             Self::EvidenceRequired => f.write_str("matching current evidence is required"),
+            Self::PermissionDenied => f.write_str("operation not permitted"),
+            Self::ReviewRequired => f.write_str("review the current proposal and contract"),
+            Self::ReconciliationRequired => {
+                f.write_str("check the existing effect before retrying")
+            }
             Self::StaleRevision { current } => {
                 write!(f, "stale task revision; current revision is {current}")
             }
