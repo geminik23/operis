@@ -18,7 +18,7 @@ We redesigned the application's task model and implemented it independently as a
 
 ### From crates.io
 
-Once `0.1.0` is published, run this in your Rust application's directory:
+Install [Operis 0.1.0](https://crates.io/crates/operis/0.1.0) from your Rust application's directory:
 
 ```sh
 cargo add operis@0.1.0
@@ -31,7 +31,7 @@ Or add the dependency to your application's `Cargo.toml`:
 operis = "0.1.0"
 ```
 
-For both optional features, replace the `operis` line with `operis = { version = "0.1.0", features = ["sqlite", "schedule"] }`. See [Choose a configuration](#choose-a-configuration) for prerequisites.
+For both optional features, replace the `operis` line with `operis = { version = "0.1.0", features = ["sqlite", "schedule"] }`. See [Choose a configuration](#choose-a-configuration) for prerequisites or browse the [0.1.0 API reference](https://docs.rs/operis/0.1.0/operis/).
 
 ### From a source checkout
 
