@@ -8,7 +8,11 @@ A Rust SDK for tracking and coordinating work across people, software, and AI ag
 
 An agent drafts a report. A person reviews it. A service submits it. If the service loses the response, the next step is to check whether the report arrived, not to submit it again.
 
-Operis is designed to keep that work together as one task, even when the people, tools, and sessions involved change.
+## Why Operis?
+
+Operis grew out of a to-do list for a personal assistant application. As we planned how to delegate work to AI agents, a single checkbox could no longer tell us what was done and what still needed attention.
+
+We redesigned the application's task model and implemented it independently as a Rust SDK. Operis tracks each handoff and execution attempt as part of the same task. Each application decides how to organize the work and who or what performs it.
 
 ## Try it locally
 
