@@ -1,0 +1,17 @@
+[package]
+name = "report-desk"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[features]
+schedule = ["operis/schedule"]
+sqlite = ["operis/sqlite", "dep:futures-lite", "dep:tempfile"]
+
+[dependencies]
+operis = { path = "../.." }
+futures-lite = { version = "2", optional = true }
+tempfile = { version = "3", optional = true }
