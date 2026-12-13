@@ -408,6 +408,33 @@ fn inconsistent_task_identity_cannot_redirect_a_write() -> Result<(), Error> {
     })
 }
 
+#[cfg(not(feature = "schedule"))]
+#[test]
+fn a_sqlite_only_handle_refuses_schedule_format_even_after_open() -> Result<(), Error> {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("work.db");
+    block_on(async {
+        let db = Sqlite::open(&file).await?;
+        Connection::open(&file)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=4;")
+            .unwrap();
+        assert_eq!(db.local().page(1, None).await, Err(Error::InvalidStore));
+        assert_eq!(
+            db.local()
+                .submit(CommandId::new(), Command::Create("No write"))
+                .await,
+            Err(Error::InvalidStore)
+        );
+        db.close().await?;
+        assert!(matches!(
+            Sqlite::open(&file).await,
+            Err(Error::InvalidStore)
+        ));
+        Ok(())
+    })
+}
+
 #[test]
 fn storage_does_not_replace_an_unknown_database() {
     let dir = tempfile::tempdir().unwrap();

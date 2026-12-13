@@ -32,6 +32,16 @@ pub enum Error {
     NotLinked,
     Cycle,
     Blocked,
+    #[cfg(feature = "schedule")]
+    ScheduleInactive,
+    #[cfg(feature = "schedule")]
+    ScheduleChanged,
+    #[cfg(feature = "schedule")]
+    InvalidSchedule,
+    #[cfg(feature = "schedule")]
+    NotDue,
+    #[cfg(feature = "schedule")]
+    DuplicateOccurrence,
     ActiveRun,
     NotOwner,
     InvalidExecution,
@@ -78,6 +88,16 @@ impl fmt::Display for Error {
             Self::NotLinked => f.write_str("link not found"),
             Self::Cycle => f.write_str("relation would create a cycle"),
             Self::Blocked => f.write_str("unfinished requirements prevent completion"),
+            #[cfg(feature = "schedule")]
+            Self::ScheduleInactive => f.write_str("schedule is paused or cancelled"),
+            #[cfg(feature = "schedule")]
+            Self::ScheduleChanged => f.write_str("the schedule no longer matches this occurrence"),
+            #[cfg(feature = "schedule")]
+            Self::InvalidSchedule => f.write_str("invalid schedule or trigger"),
+            #[cfg(feature = "schedule")]
+            Self::NotDue => f.write_str("no due occurrence"),
+            #[cfg(feature = "schedule")]
+            Self::DuplicateOccurrence => f.write_str("occurrence already recorded"),
             Self::ActiveRun => f.write_str("resolve the active attempt first"),
             Self::NotOwner => f.write_str("not authorized for this execution"),
             Self::InvalidExecution => f.write_str("invalid execution input or transition"),

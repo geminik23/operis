@@ -96,6 +96,18 @@ pub enum Change {
     EffectReserved,
     EffectConfirmed,
     EffectNotStarted,
+    #[cfg(feature = "schedule")]
+    ScheduleAdded,
+    #[cfg(feature = "schedule")]
+    ScheduleReplaced(crate::schedule::ScheduleId),
+    #[cfg(feature = "schedule")]
+    SchedulePaused(crate::schedule::ScheduleId),
+    #[cfg(feature = "schedule")]
+    ScheduleResumed(crate::schedule::ScheduleId),
+    #[cfg(feature = "schedule")]
+    ScheduleCancelled(crate::schedule::ScheduleId),
+    #[cfg(feature = "schedule")]
+    Occurred(crate::schedule::ScheduleId),
 }
 
 /// A committed fact, ordered by revision rather than wall clock time.
@@ -131,6 +143,8 @@ pub enum Command<'a> {
     Execution(TaskVersion, &'a Execution),
     /// A reviewed change or host-reported effect, never an external call.
     Policy(TaskVersion, &'a Policy),
+    #[cfg(feature = "schedule")]
+    Schedule(TaskVersion, &'a crate::schedule::Schedule),
 }
 
 impl Command<'_> {
@@ -144,6 +158,8 @@ impl Command<'_> {
     pub(crate) fn target(self) -> Option<TaskVersion> {
         match self {
             Self::Create(_) => None,
+            #[cfg(feature = "schedule")]
+            Self::Schedule(v, _) => Some(v),
             Self::UpdateGoal(v, _)
             | Self::Start(v)
             | Self::RequestReview(v)
@@ -181,6 +197,8 @@ impl Command<'_> {
             Self::Detach(..) => Change::ReferenceDetached,
             Self::Execution(_, action) => action.change(),
             Self::Policy(_, action) => action.change(),
+            #[cfg(feature = "schedule")]
+            Self::Schedule(_, action) => action.change(),
         }
     }
 }
@@ -305,6 +323,8 @@ impl Task {
             Command::Complete(_) | Command::Execution(_, Execution::Accept(_)) => {
                 self.status = Completed
             }
+            #[cfg(feature = "schedule")]
+            Command::Schedule(..) => {}
             Command::Execution(..) | Command::Policy(..) => {}
             Command::Cancel(_) => self.status = Cancelled,
             _ => return Err(Error::InvalidTransition(self.status)),

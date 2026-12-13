@@ -156,6 +156,9 @@ impl Execution {
 #[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 pub struct Request {
     pub id: RequestId,
+    #[cfg(feature = "schedule")]
+    #[cfg_attr(feature = "sqlite", serde(default))]
+    pub occurrence: Option<crate::schedule::OccurrenceId>,
     pub operation: String,
     pub requester: ActorId,
     pub executor: ActorId,
@@ -217,13 +220,38 @@ impl Executions {
         let run = self.run(id)?;
         Ok(!run.cancelled && self.current.contains(&run.request))
     }
-    pub(crate) fn refresh(&mut self, task: &Task) {
+    pub(crate) fn refresh(
+        &mut self,
+        task: &Task,
+        #[cfg(feature = "schedule")] schedules: Option<&crate::schedule::ScheduleBook>,
+    ) {
         self.current = self
             .requests
             .iter()
-            .filter(|r| r.current(task))
+            .filter(|r| {
+                #[cfg(feature = "schedule")]
+                if let Some(id) = r.occurrence
+                    && !schedules.is_some_and(|s| s.check_current(id).is_ok())
+                {
+                    return false;
+                }
+                r.current(task)
+            })
             .map(|r| r.id)
             .collect();
+    }
+    #[cfg(feature = "schedule")]
+    pub(crate) fn bind_occurrence(
+        &mut self,
+        id: crate::schedule::OccurrenceId,
+    ) -> Result<(), Error> {
+        let request = self
+            .requests
+            .last_mut()
+            .filter(|r| r.id.0 == id.0)
+            .ok_or(Error::InvalidExecution)?;
+        request.occurrence = Some(id);
+        Ok(())
     }
     pub(crate) fn invalidate(&mut self, material: &ExternalRef) {
         for request in &mut self.requests {
@@ -274,29 +302,21 @@ impl Executions {
                 input,
                 materials,
             } => {
-                if operation.trim().is_empty() {
-                    return Err(Error::InvalidExecution);
-                }
+                let basis = Request::validate(task, operation, *input, materials)?;
                 if self.active().is_some_and(|run| run.owner == actor) {
                     return Err(Error::Cycle);
                 }
-                for (i, r) in materials.iter().enumerate() {
-                    if !task.references.contains(r) {
-                        return Err(Error::NotLinked);
-                    }
-                    if materials[..i].contains(r) {
-                        return Err(Error::AlreadyLinked);
-                    }
-                }
                 self.requests.push(Request {
                     id: RequestId(next),
+                    #[cfg(feature = "schedule")]
+                    occurrence: None,
                     operation: operation.clone(),
                     requester: actor,
                     executor: *executor,
                     input: *input,
                     materials: materials.clone(),
                     cancelled: false,
-                    basis: task.basis(*input)?,
+                    basis,
                     material_changed: false,
                 });
             }
@@ -390,6 +410,26 @@ impl Executions {
 }
 
 impl Request {
+    pub(crate) fn validate(
+        task: &Task,
+        operation: &str,
+        input: Input,
+        materials: &[ExternalRef],
+    ) -> Result<Basis, Error> {
+        if operation.trim().is_empty() {
+            return Err(Error::InvalidExecution);
+        }
+        for (i, r) in materials.iter().enumerate() {
+            if !task.references.contains(r) {
+                return Err(Error::NotLinked);
+            }
+            if materials[..i].contains(r) {
+                return Err(Error::AlreadyLinked);
+            }
+        }
+        task.basis(input)
+    }
+
     fn current(&self, task: &Task) -> bool {
         !self.cancelled && !self.material_changed && task.version_for(self.basis).is_ok()
     }

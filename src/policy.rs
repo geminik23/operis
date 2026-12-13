@@ -45,8 +45,17 @@ pub enum Edit {
 #[derive(Clone)]
 pub enum Permission {
     Change(Edit),
-    Disclose { run: RunId, destination: String },
+    Disclose {
+        run: RunId,
+        destination: String,
+    },
     Effect(Effect),
+    /// Allow the named read-only request. Claim rechecks this exact grant.
+    #[cfg(feature = "schedule")]
+    Schedule(crate::schedule::ScheduledRequest),
+    /// Authorize review for one specific occurrence, never the whole series.
+    #[cfg(feature = "schedule")]
+    Occurrence(crate::schedule::OccurrenceId, Effect),
 }
 
 /// Issued by the direct task creator for one exact principal/intermediary combination.
@@ -109,22 +118,22 @@ pub enum Policy {
 }
 
 // Frame fields independently so adjacent values cannot alias. No Debug or serialized command text is hashed.
-struct Fingerprint(blake3::Hasher);
+pub(crate) struct Fingerprint(blake3::Hasher);
 impl Fingerprint {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(blake3::Hasher::new())
     }
-    fn add(&mut self, bytes: impl AsRef<[u8]>) {
+    pub(crate) fn add(&mut self, bytes: impl AsRef<[u8]>) {
         let bytes = bytes.as_ref();
         self.0
             .update(&(bytes.len() as u64).to_le_bytes())
             .update(bytes);
     }
-    fn version(&mut self, v: TaskVersion) {
+    pub(crate) fn version(&mut self, v: TaskVersion) {
         self.add(v.id.to_string());
         self.add(v.revision.to_le_bytes());
     }
-    fn finish(self) -> Digest {
+    pub(crate) fn finish(self) -> Digest {
         self.0.finalize().into()
     }
 }
@@ -204,6 +213,10 @@ impl Permission {
         match self {
             Self::Change(edit) => edit.digest(),
             Self::Effect(effect) => effect.reviewed(),
+            #[cfg(feature = "schedule")]
+            Self::Schedule(request) => request.digest(),
+            #[cfg(feature = "schedule")]
+            Self::Occurrence(_, effect) => effect.reviewed(),
             Self::Disclose { run, destination } => disclosure_digest(*run, destination),
         }
     }
@@ -251,6 +264,10 @@ impl Policy {
                 h.add(g.principal.to_string());
                 h.add(g.agent.map(|id| id.to_string()).unwrap_or_default());
                 h.add(g.permission.digest());
+                #[cfg(feature = "schedule")]
+                if let Permission::Occurrence(id, _) = &g.permission {
+                    h.version(id.0);
+                }
                 h.add([u8::from(g.usage == Usage::Once)]);
                 if let Some(expiry) = g.expires_at {
                     h.add(
@@ -311,6 +328,8 @@ pub enum EffectState {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectView {
+    #[cfg(feature = "schedule")]
+    pub occurrence: Option<crate::schedule::OccurrenceId>,
     pub approval: TaskVersion,
     pub attempt: Option<TaskVersion>,
     pub state: EffectState,
@@ -325,6 +344,12 @@ pub struct Review {
 #[derive(Clone)]
 #[cfg_attr(feature = "sqlite", derive(serde::Serialize, serde::Deserialize))]
 struct Issued {
+    #[cfg(feature = "schedule")]
+    #[cfg_attr(feature = "sqlite", serde(default))]
+    schedule_basis: Option<crate::Basis>,
+    #[cfg(feature = "schedule")]
+    #[cfg_attr(feature = "sqlite", serde(default))]
+    occurrence: Option<crate::schedule::OccurrenceId>,
     id: GrantId,
     caller: Caller,
     permission: Digest,
@@ -392,7 +417,81 @@ impl Ledger {
             .filter(|e| e.state == EffectState::Unknown)
             .map(|e| e.identity)
     }
-    fn use_grant(
+    #[cfg(feature = "schedule")]
+    fn occurrence(&self, grant: GrantId) -> Option<crate::schedule::OccurrenceId> {
+        self.grants
+            .iter()
+            .find(|g| g.id == grant)
+            .and_then(|g| g.occurrence)
+    }
+
+    // A bookkeeping change on another timer does not alter the reviewed occurrence or payload.
+    // Never advance a stale approval, or change the approval identity used to consume the grant.
+    #[cfg(feature = "schedule")]
+    pub(crate) fn advance_independent(
+        &mut self,
+        book: &crate::schedule::ScheduleBook,
+        action: &crate::schedule::Schedule,
+        previous: TaskVersion,
+        next: TaskVersion,
+    ) -> Result<bool, Error> {
+        use crate::schedule::{Schedule, ScheduleId};
+        let changed = match *action {
+            Schedule::Add { .. } => ScheduleId(next),
+            Schedule::Pause(id)
+            | Schedule::Cancel(id)
+            | Schedule::Resume { id, .. }
+            | Schedule::Replace { id, .. }
+            | Schedule::Tick { id, .. }
+            | Schedule::Deliver { id, .. } => id,
+        };
+        let mut updated = false;
+        for effect in &mut self.effects {
+            if effect.ready_at != previous
+                || !matches!(effect.state, EffectState::Ready | EffectState::NotStarted)
+            {
+                continue;
+            }
+            if let Some(id) = self
+                .grants
+                .iter()
+                .find(|g| g.id == effect.grant)
+                .and_then(|g| g.occurrence)
+                && book.occurrence(id)?.schedule != changed
+            {
+                effect.ready_at = next;
+                updated = true;
+            }
+        }
+        Ok(updated)
+    }
+
+    #[cfg(feature = "schedule")]
+    pub(crate) fn check_schedule_grant(
+        &self,
+        id: GrantId,
+        caller: Caller,
+        request: &crate::schedule::ScheduledRequest,
+        task: &Task,
+        now: SystemTime,
+        by: Option<TaskVersion>,
+    ) -> Result<(), Error> {
+        let grant = self
+            .grants
+            .iter()
+            .find(|g| g.id == id)
+            .ok_or(Error::PermissionDenied)?;
+        if !self.allowed(id, now, by)
+            || grant.caller != caller
+            || grant.permission != request.digest()
+        {
+            return Err(Error::PermissionDenied);
+        }
+        task.version_for(grant.schedule_basis.ok_or(Error::PermissionDenied)?)?;
+        Ok(())
+    }
+
+    pub(crate) fn use_grant(
         &mut self,
         id: GrantId,
         caller: Caller,
@@ -465,6 +564,8 @@ impl Ledger {
                 state = EffectState::ReconciliationRequired;
             }
             effects.push(EffectView {
+                #[cfg(feature = "schedule")]
+                occurrence: self.occurrence(e.grant),
                 approval: e.approval,
                 attempt: e.attempt,
                 state,
@@ -533,6 +634,18 @@ impl<S: Storage> ReviewContext<'_, S> {
             {
                 return Err(Error::ReviewRequired);
             }
+            #[cfg(feature = "schedule")]
+            if let Some(id) = self.ledger.occurrence(*grant) {
+                self.store
+                    .schedule_book(self.task.version.id)?
+                    .check_current(id)?;
+                if self.ledger.effects.iter().any(|a| {
+                    self.ledger.occurrence(a.grant) == Some(id)
+                        && matches!(a.state, EffectState::Confirmed | EffectState::Unknown)
+                }) {
+                    return Err(Error::ReviewRequired);
+                }
+            }
             self.ledger
                 .use_grant(*grant, caller, e.reviewed(), self.now, self.next())?;
             if self.store.uncertain(e.identity())? {
@@ -563,7 +676,41 @@ impl<S: Storage> ReviewContext<'_, S> {
                     }
                     output(self.store, version, *run)?;
                 }
+                #[cfg(feature = "schedule")]
+                let occurrence = if let Permission::Occurrence(id, _) = &g.permission {
+                    let book = self.store.schedule_book(version.id)?;
+                    book.check_current(*id)?;
+                    if g.usage != Usage::Once
+                        || !matches!(
+                            book.occurrence(*id)?.rule.action,
+                            crate::schedule::Action::Review
+                        )
+                    {
+                        return Err(Error::PermissionDenied);
+                    }
+                    Some(*id)
+                } else {
+                    None
+                };
+                #[cfg(feature = "schedule")]
+                let schedule_basis = if let Permission::Schedule(spec) = &g.permission {
+                    if subject != caller {
+                        return Err(Error::PermissionDenied);
+                    }
+                    Some(crate::Request::validate(
+                        self.task,
+                        &spec.operation,
+                        spec.input,
+                        &spec.materials,
+                    )?)
+                } else {
+                    None
+                };
                 self.ledger.grants.push(Issued {
+                    #[cfg(feature = "schedule")]
+                    schedule_basis,
+                    #[cfg(feature = "schedule")]
+                    occurrence,
                     id: GrantId(next),
                     caller: subject,
                     permission: g.permission.digest(),
@@ -662,6 +809,10 @@ impl<S: Storage> ReviewContext<'_, S> {
                     || !matches!(e.state, EffectState::Ready | EffectState::NotStarted)
                 {
                     return Err(Error::ReviewRequired);
+                }
+                #[cfg(feature = "schedule")]
+                if let Some(id) = self.ledger.occurrence(e.grant) {
+                    self.store.schedule_book(version.id)?.check_current(id)?;
                 }
                 if self.store.uncertain(e.identity)? {
                     return Err(Error::ReconciliationRequired);

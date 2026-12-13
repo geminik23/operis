@@ -2,7 +2,7 @@
 
 A Rust SDK for tracking and coordinating work across people, software, and AI agents.
 
-**Status:** Early development. This checkout supports manual tasks, scoped handoffs, relationships, host-reported results and reviewed effects in memory or in an optional SQLite file. The API and storage format are experimental.
+**Status:** Early development. This checkout supports manual tasks, scoped handoffs, relationships, host-reported results, reviewed effects and optional host-driven schedules in memory or in a SQLite file. The API and storage format are experimental.
 
 ## Work continues beyond a single execution
 
@@ -168,6 +168,40 @@ fn main() -> Result<(), operis::Error> {
 3. The creator or original principal with edit access records `Policy::Resolve` against the original attempt. Use `Confirmed` only with proof of success, `NotStarted` only with proof the action never started. If unsure, leave it unknown. Counters, logs, timeouts and cancellation are not proof. A proven non-start allows a fresh reservation under the same unchanged and still-authorized approval. A new request cannot borrow that consumed grant.
 4. Local cancellation does not erase an unresolved effect. Reconciliation remains possible without reopening or resending the cancelled task. Local transactions do not provide exactly-once execution in another system.
 
+## Schedule work without a background worker
+
+Enable `schedule` for calendar and event support, or `sqlite,schedule` to persist it. Neither feature is required for ordinary in-memory tasks. Run `cargo run --locked --features schedule --example scheduled_work`. Only the direct task creator with edit access manages rules and submits the host's clock readings or deliveries. Operis does not start a timer or wake the OS.
+
+```rust
+use operis::{Command, Error, Operis};
+use operis::schedule::{Action, Rule, Schedule, ScheduleId, Trigger};
+
+fn main() -> Result<(), Error> {
+    let mut work = Operis::memory();
+    let task = work.create("Review daily totals")?;
+    let at = "2026-12-01T00:00:00Z".parse().unwrap();
+    let trigger = Trigger::Daily {
+        zone: "Asia/Seoul".parse().unwrap(), time: "09:00".parse().unwrap(),
+    };
+    let rule = Rule { trigger, action: Action::Record };
+    let added = work.execute(Command::Schedule(task, &Schedule::Add { rule, at }))?;
+    let at = "2026-12-13T01:00:00Z".parse().unwrap();
+    let tick = Schedule::Tick { id: ScheduleId(added), at };
+    work.execute(Command::Schedule(added, &tick))?;
+    let book = work.schedules(task.id)?;
+    assert_eq!(book.occurrences().len(), 1);
+    assert!(book.occurrences()[0].coalesced);
+    assert_eq!(book.next_due(), Some("2026-12-14T00:00:00Z".parse().unwrap()));
+    Ok(())
+}
+```
+
+- `Trigger::next_after` is pure and strictly exclusive. `Once` uses UTC. `Daily` and `Weekly` use minute precision in a named IANA zone. A gap moves that slot to the first valid local minute; a fold selects the earlier instant once. Future slots keep their nominal local time. `Add` and `Replace` include a slot at the supplied start time. `Resume` skips paused slots through the supplied instant.
+- `schedules(id)` is a read-only snapshot. Poll `next_due()` per task and submit `Tick` for a due entry with the **latest** task version. One tick records only the latest due instant and advances past the backlog. Early or repeated ticks return `NotDue`. A successful recording's version identifies the `OccurrenceId`; `ScheduleId` always uses the original add receipt. `Replace` preserves old occurrence definitions. Pausing or cancelling affects only that schedule. A closed task has no next due time.
+- `Trigger::Event` matches a kind. `Deliver` also needs a stable `ExternalRef` identifying the source and delivery. Preserve that ID across redeliveries and use a distinct ID for a distinct event. The same delivery on the same schedule returns `DuplicateOccurrence` even after replacement. A retry with the original command key and identical input still returns its receipt.
+- `Action::Record` creates no request. For `Action::Request`, issue `Permission::Schedule` for the same `ScheduledRequest` to the direct creator and pin its `GrantId`. Use `Persistent` for repeated use. The grant, task inputs and executor rights are checked when recording and before claim. Replacing a revoked grant cannot revive an old request. A refused recording does not advance the timer; the host should pause or correct the rule rather than spin. Recording and creating the read-only request commit together. Follow `occurrence.request` for the existing execution API. A changed rule blocks old claims but not reporting an already started attempt. A recurring or event result cannot complete the whole task through `Accept`.
+- `Action::Review` records a review opportunity, not an external write. Use `Permission::Occurrence(occurrence_id, effect)` with `Usage::Once` and the usual explicit proposal, approval and reservation flow. No missed write is dispatched automatically. `review(id)` links the approval to its original occurrence. A later occurrence does not bypass an unresolved action. The host must check the association before delivery and must not expose raw event IDs or grant inputs to untrusted callers.
+
 ## Page through visible tasks
 
 Use `work.page(20, None)?` in memory or `session.page(20, None).await?` with SQLite. `Page` contains owned `items`, `total` before pagination, and an optional `next` cursor. Pass `page.next.as_ref()` only when `next` is present. A limit outside 1 to 100 is rejected. Visibility is applied before counting, ordering by goal then task ID, and limiting. Each call reads a fresh view: permissions are rechecked and concurrent edits may move items between pages. Restart from the first page for a fresh traversal.
@@ -225,13 +259,13 @@ fn main() -> Result<(), operis::Error> {
 
 ```
 
-- Supply an application-owned file path in an existing directory. An empty file initializes a workspace. Reopening the same file restores the local actor, registered participants, permissions, tasks, history, links and receipts. Protect the file like application data: a process with direct file access is outside the session boundary. This is not encryption or a backup/import facility. Opening an Operis format 1 or 2 file transactionally adds the missing execution, permission ledger and unresolved effect tables, upgrading it to format 3. Older builds cannot open the upgraded file. Back up important data before upgrading. Other application files and unknown format versions are rejected.
+- Supply an application-owned file path in an existing directory. An empty file initializes a workspace. Reopening the same file restores the local actor, registered participants, permissions, tasks, history, links and receipts. Protect the file like application data: a process with direct file access is outside the session boundary. This is not encryption or a backup/import facility. Opening an Operis format 1 or 2 file transactionally adds missing tables and upgrades it to format 3. The first committed schedule or scheduled request grant upgrades the file to format 4, which requires both `sqlite` and `schedule`. Opening or reading with both features alone does not opt a format 3 file into scheduling. Close older applications before upgrading. Older builds cannot open the upgraded file. Back up important data before upgrading. Other application files and unknown format versions are rejected.
 - `db.local()` selects the original local actor. The host can also await `register_actor`, `set_access`, `session` and `via_agent`. Persist the displayed actor ID with the host's authenticated mapping and parse it as `ActorId` when reconnecting. An ID by itself never authenticates a caller.
 - `SqliteSession` returns owned results from `get`, `history`, `executions`, `relations`, `blockers` and `page`. Use `submit` with an explicit key for every durable task command. Retain the key and input before submitting, including across host restarts. A receipt records a fingerprint and the committed task version, not the old goal body. There is no automatic expiry or deletion. Plan for file growth.
 - A dedicated thread per open connection handles SQLite I/O. Writers reserve the transaction before checking access, retries or revisions. Task changes, history, initial access and the receipt commit together. Independent connections coordinate through SQLite. A busy writer may cause `Error::Storage` before commit after a five-second lock wait. `Error::InvalidStore` indicates unsupported or inconsistent data. Do not discard the original file.
 - If a task submission returns `Error::OutcomeUnknown`, or its future is dropped after dispatch, the change may have committed. Retry the **same** `CommandId` and input with current read access; never assume it failed or generate a replacement key. Host administration calls have no command receipts. `close` closes that connection and its sessions. Other connections are independent.
 
-There is no identity provider, built-in executor, provider connector, scheduling or automatic task processing yet.
+There is no identity provider, built-in executor, provider connector or automatic task processing yet.
 
 ## Longer-term design goals
 

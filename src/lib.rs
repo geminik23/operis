@@ -19,6 +19,8 @@ mod id;
 mod page;
 mod policy;
 mod relations;
+#[cfg(feature = "schedule")]
+pub mod schedule;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 mod store;
@@ -131,6 +133,12 @@ macro_rules! work_api {
         /// Read confirmed changes in increasing revision order.
         pub fn history(&self, id: TaskId) -> Result<&[HistoryEntry], Error> {
             Ok(&self.store.read(self.caller, id)?.history)
+        }
+
+        /// Read schedules and recorded occurrences without advancing timers or dispatching work.
+        #[cfg(feature = "schedule")]
+        pub fn schedules(&self, id: TaskId) -> Result<schedule::ScheduleBook, Error> {
+            self.store.schedules(self.caller, id)
         }
 
         /// Read requests and results with freshness evaluated against the same task snapshot.

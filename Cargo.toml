@@ -6,9 +6,12 @@ description = "A Rust SDK for tracking and coordinating work across people, soft
 license = "Apache-2.0"
 
 [features]
-sqlite = ["dep:tokio-rusqlite", "dep:serde", "dep:serde_json", "uuid/serde"]
+sqlite = ["dep:tokio-rusqlite", "dep:serde", "dep:serde_json", "uuid/serde", "chrono?/serde", "chrono-tz?/serde"]
+schedule = ["dep:chrono", "dep:chrono-tz"]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
+chrono-tz = { version = "0.10", default-features = false, optional = true }
 tokio-rusqlite = { version = "0.10", features = ["bundled"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
@@ -22,6 +25,10 @@ tempfile = "3"
 [[example]]
 name = "persistent_task"
 required-features = ["sqlite"]
+
+[[example]]
+name = "scheduled_work"
+required-features = ["schedule"]
 
 [workspace]
 resolver = "3"

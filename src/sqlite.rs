@@ -3,7 +3,7 @@ use crate::{
     Access, ActorId, Blockers, Change, Command, CommandId, Cursor, Disclosure, Error, Executions,
     ExternalRef, HistoryEntry, Output, Page, Proposal, Relation, Review, Task, TaskId, TaskVersion,
     policy::Ledger,
-    store::{Caller, Intent, Storage},
+    store::{Caller, Intent, Storage, Updates},
 };
 use std::{path::Path, time::Duration};
 use tokio_rusqlite::{
@@ -74,7 +74,7 @@ fn initialize(conn: &mut rusqlite::Connection) -> Result<ActorId, Error> {
                 .map_err(storage)?;
             local
         }
-        (1330664019, 1..=3) => {
+        (1330664019, 1..=4) if format < 4 || cfg!(feature = "schedule") => {
             let id: String = tx
                 .query_row(
                     "SELECT local_actor FROM workspace JOIN actors ON id=local_actor",
@@ -98,8 +98,21 @@ fn initialize(conn: &mut rusqlite::Connection) -> Result<ActorId, Error> {
             CREATE INDEX uncertain_task ON uncertain(task);
             PRAGMA user_version = 3;").map_err(storage)?;
     }
+
     tx.commit().map_err(|_| Error::OutcomeUnknown)?;
     Ok(local)
+}
+
+// Another connection may have enabled scheduling since this file was opened.
+fn check_format(tx: &Transaction<'_>) -> Result<u32, Error> {
+    let version: u32 = tx
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(storage)?;
+    if version == 3 || (version == 4 && cfg!(feature = "schedule")) {
+        Ok(version)
+    } else {
+        Err(Error::InvalidStore)
+    }
 }
 
 /// Trusted host handle. Each open file uses a dedicated SQLite connection thread.
@@ -228,6 +241,7 @@ impl SqliteSession {
         self.connection
             .call_raw(move |conn| {
                 let tx = conn.transaction().map_err(storage)?;
+                check_format(&tx)?;
                 f(&tx)
             })
             .await
@@ -244,6 +258,7 @@ impl SqliteSession {
                 let mut tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(storage)?;
+                check_format(&tx)?;
                 let result = f(&mut tx)?;
                 tx.commit().map_err(|_| Error::OutcomeUnknown)?;
                 Ok(result)
@@ -280,6 +295,11 @@ impl SqliteSession {
                 let r = reference.clone();
                 send!(Detach(v, &r))
             }
+            #[cfg(feature = "schedule")]
+            Schedule(v, action) => {
+                let action = action.clone();
+                send!(Schedule(v, &action))
+            }
             Policy(v, action) => {
                 let action = action.clone();
                 send!(Policy(v, &action))
@@ -296,6 +316,13 @@ impl SqliteSession {
             Link(v, r) => send!(Link(v, r)),
             Unlink(v, r) => send!(Unlink(v, r)),
         }
+    }
+
+    /// Fetch a schedule snapshot without recording occurrences.
+    #[cfg(feature = "schedule")]
+    pub async fn schedules(&self, id: TaskId) -> Result<crate::schedule::ScheduleBook, Error> {
+        let caller = self.caller;
+        self.read(move |tx| tx.schedules(caller, id)).await
     }
 
     /// Validate without consuming grants or recording a proposal.
@@ -387,6 +414,27 @@ impl SqliteSession {
 }
 
 impl Storage for Transaction<'_> {
+    #[cfg(feature = "schedule")]
+    fn schedule_book(&self, id: TaskId) -> Result<crate::schedule::ScheduleBook, Error> {
+        if check_format(self)? == 3 {
+            return Ok(Default::default());
+        }
+        let body: Option<String> = self
+            .query_row(
+                "SELECT body FROM schedules WHERE task=?",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        let book: crate::schedule::ScheduleBook = body.map(decode).transpose()?.unwrap_or_default();
+        if book.entries().iter().any(|s| s.id.0.id != id)
+            || book.occurrences().iter().any(|o| o.id.0.id != id)
+        {
+            return Err(Error::InvalidStore);
+        }
+        Ok(book)
+    }
     fn ledger(&self, id: TaskId) -> Result<Ledger, Error> {
         let body: Option<String> = self
             .query_row(
@@ -508,8 +556,7 @@ impl Storage for Transaction<'_> {
         links: Vec<Relation>,
         event: HistoryEntry,
         receipt: Option<(CommandId, Intent)>,
-        executions: Option<Executions>,
-        ledger: Option<Ledger>,
+        updates: Updates,
     ) -> Result<(), Error> {
         let id = task.version.id.to_string();
         let revision = i64::try_from(event.revision).map_err(|_| Error::Storage)?;
@@ -538,7 +585,15 @@ impl Storage for Transaction<'_> {
             params![id, revision, encode(&event)?],
         )
         .map_err(storage)?;
-        if let Some(log) = executions {
+        #[cfg(feature = "schedule")]
+        if let Some(book) = updates.schedules {
+            // Merely opening an existing workspace with extra features must not upgrade it.
+            if check_format(self)? == 3 {
+                self.execute_batch("CREATE TABLE schedules(task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), body TEXT NOT NULL); PRAGMA user_version=4;").map_err(storage)?;
+            }
+            self.execute("INSERT INTO schedules VALUES (?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body",params![id,encode(&book)?]).map_err(storage)?;
+        }
+        if let Some(log) = updates.executions {
             if let Change::Connected(run) = event.change {
                 let external = log.run(run)?.external.as_ref().ok_or(Error::InvalidStore)?;
                 let claimed = i64::try_from(run.0.revision).map_err(|_| Error::InvalidStore)?;
@@ -550,7 +605,7 @@ impl Storage for Transaction<'_> {
             }
             self.execute("INSERT INTO executions VALUES (?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body", params![id,encode(&log)?]).map_err(storage)?;
         }
-        if let Some(log) = ledger {
+        if let Some(log) = updates.ledger {
             self.execute("INSERT INTO policies VALUES (?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body",params![id,encode(&log)?]).map_err(storage)?;
             self.execute("DELETE FROM uncertain WHERE task=?", [&id])
                 .map_err(storage)?;

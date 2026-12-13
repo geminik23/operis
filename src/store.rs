@@ -22,6 +22,8 @@ pub(crate) struct Record {
     links: Vec<Relation>,
     executions: Executions,
     ledger: Ledger,
+    #[cfg(feature = "schedule")]
+    schedules: crate::schedule::ScheduleBook,
     access: HashMap<ActorId, Access>,
 }
 
@@ -48,6 +50,8 @@ impl Intent {
             }
             Command::Execution(_, action) => Some(blake3::Hash::from(action.fingerprint())),
             Command::Policy(_, action) => Some(blake3::Hash::from(action.fingerprint())),
+            #[cfg(feature = "schedule")]
+            Command::Schedule(_, action) => Some(blake3::Hash::from(action.fingerprint())),
             _ => command.goal().map(|goal| blake3::hash(goal.as_bytes())),
         };
         Self {
@@ -60,8 +64,32 @@ impl Intent {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Updates {
+    pub executions: Option<Executions>,
+    pub ledger: Option<Ledger>,
+    #[cfg(feature = "schedule")]
+    pub schedules: Option<crate::schedule::ScheduleBook>,
+}
+
 // Each operation sees one consistent view. A writer owns it through receipt publication.
 pub(crate) trait Storage: Sized {
+    #[cfg(feature = "schedule")]
+    fn schedule_book(&self, id: TaskId) -> Result<crate::schedule::ScheduleBook, Error>;
+    #[cfg(feature = "schedule")]
+    fn schedules(
+        &self,
+        caller: Caller,
+        id: TaskId,
+    ) -> Result<crate::schedule::ScheduleBook, Error> {
+        self.permission(caller, id)?;
+        if caller.agent.is_some() {
+            return Err(Error::PermissionDenied);
+        }
+        let mut book = self.schedule_book(id)?;
+        book.close(self.task(id)?.status);
+        Ok(book)
+    }
     fn ledger(&self, id: TaskId) -> Result<Ledger, Error>;
     fn uncertain(&self, identity: [u8; 32]) -> Result<bool, Error>;
 
@@ -120,7 +148,17 @@ pub(crate) trait Storage: Sized {
             return Err(Error::PermissionDenied);
         }
         let mut log = self.execution_log(id)?;
-        log.refresh(&self.task(id)?);
+        #[cfg(feature = "schedule")]
+        let schedules = if log.requests().iter().any(|r| r.occurrence.is_some()) {
+            Some(self.schedule_book(id)?)
+        } else {
+            None
+        };
+        log.refresh(
+            &self.task(id)?,
+            #[cfg(feature = "schedule")]
+            schedules.as_ref(),
+        );
         Ok(log)
     }
     fn save(
@@ -129,8 +167,7 @@ pub(crate) trait Storage: Sized {
         links: Vec<Relation>,
         event: HistoryEntry,
         receipt: Option<(CommandId, Intent)>,
-        executions: Option<Executions>,
-        ledger: Option<Ledger>,
+        updates: Updates,
     ) -> Result<(), Error>;
 
     fn permission(&self, caller: Caller, id: TaskId) -> Result<Access, Error> {
@@ -286,8 +323,7 @@ pub(crate) trait Storage: Sized {
             };
         }
         let now = SystemTime::now();
-        let mut executions = None;
-        let mut ledger = None;
+        let mut updates = Updates::default();
         let mut disclosed = None;
         let (task, links) = if let Some(version) = target {
             if access != Some(Access::Edit)
@@ -331,7 +367,25 @@ pub(crate) trait Storage: Sized {
                         now,
                     }
                     .apply(action)?;
-                    ledger = Some(log);
+                    #[cfg(feature = "schedule")]
+                    if matches!(
+                        action,
+                        Policy::Grant(crate::Grant {
+                            permission: crate::Permission::Schedule(_),
+                            ..
+                        })
+                    ) {
+                        // A scheduled grant already carries input state that a non-scheduling writer cannot preserve.
+                        updates.schedules = Some(self.schedule_book(id)?);
+                    }
+                    updates.ledger = Some(log);
+                }
+                #[cfg(feature = "schedule")]
+                Command::Schedule(_, action) => {
+                    if task.created_by != caller.actor {
+                        return Err(Error::NotOwner);
+                    }
+                    updates = crate::schedule::stage(self, caller, &task, action, now)?;
                 }
                 Command::Execution(_, action) => {
                     if caller.agent.is_some() {
@@ -346,7 +400,14 @@ pub(crate) trait Storage: Sized {
                             }
                         }
                         Execution::Claim(request) => {
-                            let requester = log.request(*request)?.requester;
+                            let request = log.request(*request)?;
+                            let requester = request.requester;
+                            #[cfg(feature = "schedule")]
+                            if let Some(occurrence) = request.occurrence {
+                                crate::schedule::check_claim(
+                                    self, &task, request, occurrence, now,
+                                )?;
+                            }
                             if self.access(id, requester)? != Some(Access::Edit) {
                                 return Err(Error::NotOwner);
                             }
@@ -358,6 +419,21 @@ pub(crate) trait Storage: Sized {
                                 }
                             }
                         }
+                        #[cfg(feature = "schedule")]
+                        Execution::Accept(run) => {
+                            if let Some(occurrence) =
+                                log.request(log.run(*run)?.request)?.occurrence
+                            {
+                                let book = self.schedule_book(id)?;
+                                book.check_current(occurrence)?;
+                                if !matches!(
+                                    book.occurrence(occurrence)?.rule.trigger,
+                                    crate::schedule::Trigger::Once(_)
+                                ) {
+                                    return Err(Error::InvalidExecution);
+                                }
+                            }
+                        }
                         _ => {}
                     }
                     log.apply(&task, caller.actor, action)?;
@@ -366,12 +442,12 @@ pub(crate) trait Storage: Sized {
                     {
                         return Err(Error::ExternalIdConflict);
                     }
-                    executions = Some(log);
+                    updates.executions = Some(log);
                 }
                 Command::Detach(_, reference) => {
                     let mut log = self.execution_log(id)?;
                     log.invalidate(reference);
-                    executions = Some(log);
+                    updates.executions = Some(log);
                 }
                 Command::Complete(_) | Command::Cancel(_) => {
                     if self.execution_log(id)?.active().is_some() {
@@ -415,7 +491,7 @@ pub(crate) trait Storage: Sized {
             at: now,
             change: command.change(),
         };
-        self.save(task, links, event, pending, executions, ledger)?;
+        self.save(task, links, event, pending, updates)?;
         Ok((version, disclosed))
     }
 }
@@ -492,6 +568,15 @@ impl Store {
 }
 
 impl Storage for Store {
+    #[cfg(feature = "schedule")]
+    fn schedule_book(&self, id: TaskId) -> Result<crate::schedule::ScheduleBook, Error> {
+        Ok(self
+            .tasks
+            .get(&id)
+            .ok_or(Error::NotFound)?
+            .schedules
+            .clone())
+    }
     fn ledger(&self, id: TaskId) -> Result<Ledger, Error> {
         Ok(self.tasks.get(&id).ok_or(Error::NotFound)?.ledger.clone())
     }
@@ -545,8 +630,7 @@ impl Storage for Store {
         links: Vec<Relation>,
         event: HistoryEntry,
         receipt: Option<(CommandId, Intent)>,
-        executions: Option<Executions>,
-        ledger: Option<Ledger>,
+        updates: Updates,
     ) -> Result<(), Error> {
         let version = task.version;
         if event.change == Change::Created {
@@ -560,6 +644,8 @@ impl Storage for Store {
                 history: vec![event],
                 executions: Executions::default(),
                 ledger: Ledger::default(),
+                #[cfg(feature = "schedule")]
+                schedules: Default::default(),
                 access: HashMap::from([(event.actor, Access::Edit)]),
             });
         } else {
@@ -567,10 +653,14 @@ impl Storage for Store {
             record.task = task;
             record.links = links;
             record.history.push(event);
-            if let Some(log) = ledger {
+            #[cfg(feature = "schedule")]
+            if let Some(book) = updates.schedules {
+                record.schedules = book;
+            }
+            if let Some(log) = updates.ledger {
                 record.ledger = log;
             }
-            if let Some(log) = executions {
+            if let Some(log) = updates.executions {
                 record.executions = log;
             }
         }
