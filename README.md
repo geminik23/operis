@@ -2,7 +2,7 @@
 
 A Rust SDK for tracking and coordinating work across people, software, and AI agents.
 
-**Status:** Early development. This checkout supports manual tasks, scoped handoffs, relationships, host-reported results, reviewed effects and optional host-driven schedules in memory or in a SQLite file. The API and storage format are experimental.
+**0.1.0 experimental candidate · Rust 1.89+ · Edition 2024.** The default workspace is in memory and disappears when dropped. Enable `sqlite` for persistence or `schedule` for calendar and event rules. Operis does not start a worker, call a model or send data to another service.
 
 ## Work continues beyond a single execution
 
@@ -12,7 +12,7 @@ Operis is designed to keep that work together as one task, even when the people,
 
 ## Try it locally
 
-Run `cargo run --locked --example manual_task` from this checkout. No database, server, model key, or async runtime is required.
+Run `cargo run --locked --example manual_task` from the source checkout. No database, server, model key, or async runtime is required. All `cargo run --example` commands below assume the checkout root, not your application's directory.
 
 To use the source from your own Rust application, put the application and the `operis` checkout in sibling directories and add this entry to the application's `Cargo.toml`:
 
@@ -48,6 +48,17 @@ A `TaskVersion` pairs a task ID with the revision you observed. Pass it to mutat
 - `start` moves open work or work under review to `InProgress`. `request_review` moves work in progress to `InReview`. Changing the goal during review returns the task to `Open`.
 - `complete` requires all required children and prerequisites to be complete. `complete` and `cancel` do not require a run or file for ordinary manual work. Resolve active attempts first. Tasks requiring evidence must instead accept a matching successful attempt. Completed and cancelled tasks remain readable but cannot be edited or reopened. Revocation, separately authorized disclosure and reconciliation of an existing effect remain possible.
 - Match `Error::StaleRevision` to read the latest task and reconsider your edit. Do not blindly replace a rejected revision with the current one. Invalid IDs, missing tasks, closed tasks, and invalid transitions have distinct errors.
+
+## Choose a configuration
+
+| Dependency features | What the application provides |
+|---|---|
+| None | A synchronous `Operis::memory()` workspace. Reads such as `get` borrow the current task. |
+| `schedule` | The host supplies UTC clock readings or events. No timer, daemon or database is required. |
+| `sqlite` | An application-owned file path, an async executor and a C compiler to build bundled SQLite. Session reads return owned results. |
+| `sqlite`, `schedule` | Both capabilities, including durable scheduled requests and reviewed occurrences. |
+
+For example, replace the dependency entry with `operis = { path = "../operis", features = ["sqlite", "schedule"] }` for both options. The local verification target is Windows ARM64 (`aarch64-pc-windows-msvc`); other targets have not been verified for this candidate. Rust API compatibility, file format compatibility and any host-defined network protocol are separate. Review changes before upgrading; do not use the internal database representation as a wire format.
 
 ## Hand work to another participant
 
@@ -129,7 +140,7 @@ fn main() -> Result<(), operis::Error> {
 }
 ```
 
-Use the same `Command::Execution` actions with `SqliteSession::submit(...).await` to persist each step. Keep each logical command key and its original inputs before submitting. The version returned by `Request` identifies the delegation; the version returned by each `Claim` identifies one attempt. Use a fresh task version for each new change, not a stale claim receipt. `executions(id)` returns a scoped snapshot of requests, attempts, active ownership and results separately from task lists. Only store data suitable for all task readers, never credentials or raw diagnostics.
+Use the same `Command::Execution` actions with `SqliteSession::submit(...).await` to persist each step. Keep each logical command key and its original inputs before submitting. The version returned by `Request` identifies the delegation; `claim` identifies one attempt by `RunId`. Use a fresh task version for each new change, not a stale claim receipt. `executions(id)` returns a scoped snapshot of requests, attempts, active ownership and results separately from task lists. Only store data suitable for all task readers, never credentials or raw diagnostics.
 
 `candidates(version)` lists the direct editor's own requests on that task, including terminal and unavailable requests, without returning previous outputs. `Ready` is a hint, not authority. Inspect `Unavailable(reason)` for a prerequisite, changed input, revoked permission or a different active request. `Active` is accepted but unfinished; `Unconfirmed` needs a delivery check. `Succeeded` and `Cancelled` are not candidates for another attempt. Read a fresh version after a stale revision. Polling does not consume grants, record occurrences or start jobs.
 
@@ -140,7 +151,7 @@ Use the same `Command::Execution` actions with `SqliteSession::submit(...).await
 
 - A direct editor requests work from a designated editor. Only that executor can claim, connect and report. Intermediary sessions cannot submit execution actions. At claim time the requester must still have edit access, prerequisites must be complete and inputs current. Several requests may exist but only one run can be active per task.
 - With `ClaimMode::External`, use the `RunId` string as a correlation key **before** delivery. An external run without an ID might already have been accepted. A replayed claim is not an instruction to dispatch again. Query the program by that key; if acceptance is unknown, keep the attempt open. Only report `NotDelivered` when the host has proof. A timeout, lost response or dropped future is not proof.
-- `Connect` binds a confirmed external source/key to one run across the workspace. Reconnect by reading the same run, not by claiming another. For external attempts report `Failed` or `Succeeded` only after connection. Failure or proven non-delivery permits an explicit new claim for the same request. A completed request cannot run again. An owner or requester can cancel a pending or connected request locally; cancellation does not stop an external program. Unknown delivery must be reconciled first.
+- `Connect` binds a confirmed external source/key to one run across the workspace. Reconnect by reading the same run, not by claiming another. For external attempts report `Failed` or `Succeeded` only after connection. Failure or proven non-delivery permits an explicit new claim for the same request. A successful or cancelled request cannot run again. The designated executor or requester can cancel a pending or accepted request locally; cancellation does not stop an external program. Unknown delivery must be reconciled first.
 - Success can have no value, a count, flag or text, with an independent optional artifact reference and evidence class. A result never automatically closes the task. `RequireEvidence(Some(class))` makes explicit acceptance of a matching current success mandatory. The host vouches for the evidence; Operis checks identity, class, input freshness and completion requirements, not the truth of the result.
 - `Input::Goal` survives a handoff. Use `Input::Assignee` for account-dependent work. Select attached references through `materials` and notify Operis with `MaterialChanged` when the host's data changes. Detaching a selected input also invalidates it. New goals, required links or evidence requirements invalidate old results without erasing them. `is_current` checks inputs, not success or authority. Acceptance checks again at commit time.
 
@@ -257,6 +268,17 @@ An exact retry by the same principal and intermediary with current read access n
 
 **Memory lifetime:** Each `Operis::memory()` creates a new local actor and an empty workspace. Tasks, history, and explicit command receipts grow with accepted changes and are lost when the workspace is dropped. Reusing an ID in a new workspace does not restore or deduplicate anything.
 
+### Which outcome is unknown?
+
+| Observation | What to do |
+|---|---|
+| `Error::OutcomeUnknown` after submitting a command | The local commit was not confirmed. Keep the key and original input. Check the receipt by retrying that same command, not by issuing a new one. |
+| `Claim::Replayed(run)` or `Error::ClaimReplayed(run)` | Read the original run and check delivery. Do not invoke the executor again. |
+| `EffectState::Unknown` after `Policy::Begin` | The local reservation exists but the external result is unresolved. Query the provider before `Policy::Resolve`. Replaying `Begin` does not authorize another send. |
+| `Error::InvalidStore` on open | Keep the file. Check its format and required features instead of creating a replacement. |
+
+For example, if a `Begin` reply is lost, its local commit may be uncertain. A retry that returns `ReconciliationRequired` is not a successful new reservation. Inspect `review` and verify the original action with the provider. Cancellation stops future work; it does not archive or physically erase the task, remove its receipts or prove that an external action stopped.
+
 ## Persist work with SQLite
 
 Enable the optional `sqlite` feature on `operis`. Run `cargo run --locked --features sqlite --example persistent_task` for a temporary-file example. The bundled SQLite build needs a C compiler. The default library does not include the DB driver. No database server or global Tokio runtime is required. The example uses a development-only executor. In an async application, await the methods directly on the host's executor.
@@ -308,9 +330,11 @@ Close older applications and back up important files before upgrading. Older bui
 
 There is no identity provider, built-in executor, provider connector or automatic task processing yet.
 
-## Check an independent consumer
+## Check an independent consumer (source checkout only)
 
 From a source checkout, run `python tests/consumer/verify.py` with Python 3.9+, Git, a locally installed rustup `stable` toolchain, a C compiler for bundled SQLite and a populated Cargo registry cache. This opt-in check uses the SDK at Git `HEAD` and the current `tests/consumer/` application, not uncommitted library edits. It builds in a new system temporary directory outside the checkout, resolves a fresh application lockfile offline and checks default, `schedule`, `sqlite` and `sqlite,schedule` separately. It refuses inherited Cargo configuration overrides. The normal SDK test command does not run these separate builds.
+
+To verify an unpacked local package instead, run `python tests/consumer/verify.py path/to/operis-0.1.0` from the checkout. Add `--toolchain 1.89.0` to select that installed compiler instead of stable. This tests the extracted source as a local dependency, not a registry installation.
 
 The application prints `Completed: Review the monthly report`. Its handoff test also tries assignment without access and expects `NotFound`. The SQLite scenarios reopen the file under another participant and check an unanswered send against a local stand-in, not a live mail service. No model key or service credentials are needed. Missing or yanked cached dependencies can prevent fresh offline resolution even if the SDK's own locked build works. Prepare the missing crates before retrying; do not copy the SDK lockfile into the app.
 

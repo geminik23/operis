@@ -1,11 +1,12 @@
 """Run the downstream application outside both workspaces, without a registry update."""
 
+import argparse
 import io
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
+
 import tempfile
 import zipfile
 
@@ -14,7 +15,7 @@ FIXTURE = Path(__file__).resolve().parent
 ROOT = FIXTURE.parents[1]
 
 
-def verify(directory):
+def verify(directory, toolchain, source):
     sdk = directory / "operis"
     app = directory / "report-desk"
     target = directory / "target"
@@ -32,9 +33,9 @@ def verify(directory):
     if any((cargo_home / file).exists() for file in ("config", "config.toml")):
         raise SystemExit("Use a Cargo home without global configuration overrides")
     env.update(CARGO_TARGET_DIR=str(target), CARGO_NET_OFFLINE="true")
-    if len(sys.argv) == 2:
+    if source is not None:
         # Reuse the same app with an unpacked local package, not a registry install.
-        source = Path(sys.argv[1]).resolve(strict=True)
+        source = source.resolve(strict=True)
         shutil.copytree(source, sdk, ignore=shutil.ignore_patterns("target", ".git"))
         print("SDK directory:", source, flush=True)
     else:
@@ -51,7 +52,7 @@ def verify(directory):
     manifest.write_text(text.replace('path = "../.."', 'path = "../operis"'), encoding="utf-8")
 
     def run(*args, capture=False):
-        return subprocess.run(["rustup", "run", "stable", *args], cwd=app, env=env,
+        return subprocess.run(["rustup", "run", toolchain, *args], cwd=app, env=env,
                               check=True, text=True, stdout=subprocess.PIPE if capture else None).stdout
 
     print("Consumer:", app, flush=True)
@@ -76,7 +77,9 @@ def verify(directory):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 2:
-        raise SystemExit("usage: verify.py [unpacked-sdk-directory]")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", nargs="?", type=Path, help="unpacked SDK directory (default: Git HEAD)")
+    parser.add_argument("--toolchain", default="stable", help="installed rustup toolchain (default: stable)")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="operis-consumer-") as tmp:
-        verify(Path(tmp).resolve())
+        verify(Path(tmp).resolve(), args.toolchain, args.source)

@@ -11,7 +11,8 @@ pub enum Error {
     InvalidPageSize,
     /// The storage operation failed before commit.
     Storage,
-    /// The commit could not be confirmed. Reconcile using the same command ID.
+    /// A local commit could not be confirmed. Retry a keyed command with its original ID and input.
+    /// This is not an external outcome; inspect [`crate::Review`] for unresolved actions.
     OutcomeUnknown,
     /// The file or stored data does not match the supported format.
     InvalidStore,
@@ -52,6 +53,7 @@ pub enum Error {
     /// Missing, mismatched, consumed, revoked, or expired permission.
     PermissionDenied,
     ReviewRequired,
+    /// Inspect the original reservation or outstanding action. Do not dispatch on this error.
     ReconciliationRequired,
     /// Read the latest task and reconsider the change before submitting a new intent.
     StaleRevision {

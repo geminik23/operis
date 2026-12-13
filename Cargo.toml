@@ -2,8 +2,16 @@
 name = "operis"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 description = "A Rust SDK for tracking and coordinating work across people, software, and AI agents."
 license = "Apache-2.0"
+repository = "https://github.com/geminik23/operis"
+readme = "README.md"
+keywords = ["tasks", "handoff", "scheduling", "agents", "sqlite"]
+categories = ["data-structures"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 sqlite = ["dep:tokio-rusqlite", "dep:serde", "dep:serde_json", "uuid/serde", "chrono?/serde", "chrono-tz?/serde"]

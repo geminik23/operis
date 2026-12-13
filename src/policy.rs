@@ -110,10 +110,13 @@ pub enum Policy {
     Propose(Proposal),
     /// Direct creator confirmation against the exact revision returned by Propose.
     Approve(Proposal),
+    /// Reserve before sending. Only a fresh success authorizes the host to send once.
+    /// Reusing the command key returns [`Error::ReconciliationRequired`], not another reservation.
     Begin {
         approval: TaskVersion,
         effect: Effect,
     },
+    /// Record a verified provider result even after cancellation. Never guess from a timeout.
     Resolve {
         attempt: TaskVersion,
         result: Resolution,
@@ -405,6 +408,7 @@ pub enum EffectState {
     Ready,
     /// An identical action is outstanding elsewhere. No other task ID is disclosed.
     ReconciliationRequired,
+    /// A committed reservation whose external result still needs verification.
     Unknown,
     NotStarted,
     Confirmed,

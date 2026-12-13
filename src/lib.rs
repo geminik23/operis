@@ -3,7 +3,18 @@
 //! Assigning a task does not grant access. The host uses [`Operis::set_access`] and selects a [`Session`].
 //! For a handoff, parse the displayed [`TaskId`] in the same workspace and read the current task and history.
 //! Look up prior attempts with [`Session::executions`] and check [`Review::reconciliation_required`] before retrying an external action.
-//! Enable `sqlite` to reopen persistent workspaces and `schedule` for host-driven occurrences.
+//! Enable `sqlite` for owned, asynchronous reads from a persistent workspace and `schedule` for host-driven occurrences.
+//! No feature starts a worker or invokes an external service.
+//!
+//! # Execution and recovery
+//!
+//! Inspect [`Session::candidates`] before calling [`Session::claim`]. Only [`Claim::Acquired`] permits one invocation.
+//! [`Claim::Replayed`] identifies a previous attempt. A claim made via [`Session::submit`] returns [`Error::ClaimReplayed`] on replay.
+//! [`Execution::Accept`] completes a task using a result; [`Policy::Approve`] authorizes a reviewed proposal instead.
+//! [`Error::OutcomeUnknown`] concerns a local commit. [`EffectState::Unknown`] concerns an unresolved external action.
+//! Never infer that an external action did not happen from a lost response.
+//!
+//! # First task
 //!
 //! ```
 //! use operis::{Operis, TaskStatus};

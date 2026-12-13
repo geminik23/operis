@@ -406,6 +406,7 @@ impl SqliteSession {
             .await
     }
 
+    /// Read an owned task at the current access level. Separate reads need not share a revision.
     pub async fn get(&self, id: TaskId) -> Result<Task, Error> {
         let caller = self.caller;
         self.read(move |tx| {
@@ -415,6 +416,7 @@ impl SqliteSession {
         .await
     }
 
+    /// Read committed changes in revision order without restoring earlier goal text.
     pub async fn history(&self, id: TaskId) -> Result<Vec<HistoryEntry>, Error> {
         let caller = self.caller;
         self.read(move |tx| {
@@ -436,11 +438,13 @@ impl SqliteSession {
         self.read(move |tx| tx.executions(caller, id)).await
     }
 
+    /// Return outgoing relationships whose targets are visible to the caller.
     pub async fn relations(&self, id: TaskId) -> Result<Vec<Relation>, Error> {
         let caller = self.caller;
         self.read(move |tx| tx.relations(caller, id)).await
     }
 
+    /// Inspect unfinished requirements. Hidden ones set `restricted` without exposing their IDs.
     pub async fn blockers(&self, id: TaskId) -> Result<Blockers, Error> {
         let caller = self.caller;
         self.read(move |tx| tx.blockers(caller, id)).await
