@@ -2,7 +2,7 @@
 
 A Rust SDK for tracking and coordinating work across people, software, and AI agents.
 
-**0.1.0 experimental candidate · Rust 1.89+ · Edition 2024.** The default workspace is in memory and disappears when dropped. Enable `sqlite` for persistence or `schedule` for calendar and event rules. Operis does not start a worker, call a model or send data to another service.
+**0.1.0 · Experimental Rust SDK · Rust 1.89+ · Edition 2024.** The default workspace is in memory and disappears when dropped. Enable `sqlite` for persistence or `schedule` for calendar and event rules. Operis does not start a worker, call a model or send data to another service.
 
 ## Work continues beyond a single execution
 
@@ -14,18 +14,39 @@ Operis grew out of a to-do list for a personal assistant application. As we plan
 
 We redesigned the application's task model and implemented it independently as a Rust SDK. Operis tracks each handoff and execution attempt as part of the same task. Each application decides how to organize the work and who or what performs it.
 
-## Try it locally
+## Add Operis to your application
 
-Run `cargo run --locked --example manual_task` from the source checkout. No database, server, model key, or async runtime is required. All `cargo run --example` commands below assume the checkout root, not your application's directory.
+### From crates.io
 
-To use the source from your own Rust application, put the application and the `operis` checkout in sibling directories and add this entry to the application's `Cargo.toml`:
+Once `0.1.0` is published, run this in your Rust application's directory:
+
+```sh
+cargo add operis@0.1.0
+```
+
+Or add the dependency to your application's `Cargo.toml`:
+
+```toml
+[dependencies]
+operis = "0.1.0"
+```
+
+For both optional features, replace the `operis` line with `operis = { version = "0.1.0", features = ["sqlite", "schedule"] }`. See [Choose a configuration](#choose-a-configuration) for prerequisites.
+
+### From a source checkout
+
+To try Operis without creating an app, run `cargo run --locked --example manual_task` from the checkout root. No database, server, model key, or async runtime is required. All `cargo run --example` commands in this guide use the checkout root.
+
+To use an unpublished or modified checkout in your own app, put the application and the `operis` checkout in sibling directories and use this dependency **instead of** the registry entry:
 
 ```toml
 [dependencies]
 operis = { path = "../operis" }
 ```
 
-Use the following as the application's `src/main.rs` and run `cargo run` there. The same task ID survives the edit and completion. You should see three history entries in order: `Created`, `GoalUpdated`, `Completed`. The in-memory workspace itself does not survive process exit.
+## Create your first task
+
+With either dependency source, save the following as your application's `src/main.rs` and run `cargo run` in the application directory. The same task ID survives the edit and completion. You should see three history entries in order: `Created`, `GoalUpdated`, `Completed`. The in-memory workspace itself does not survive process exit.
 
 ```rust
 use operis::{Error, Operis, TaskId, TaskStatus};
@@ -62,7 +83,13 @@ A `TaskVersion` pairs a task ID with the revision you observed. Pass it to mutat
 | `sqlite` | An application-owned file path, an async executor and a C compiler to build bundled SQLite. Session reads return owned results. |
 | `sqlite`, `schedule` | Both capabilities, including durable scheduled requests and reviewed occurrences. |
 
-For example, replace the dependency entry with `operis = { path = "../operis", features = ["sqlite", "schedule"] }` for both options. The local verification target is Windows ARM64 (`aarch64-pc-windows-msvc`); other targets have not been verified for this candidate. Rust API compatibility, file format compatibility and any host-defined network protocol are separate. Review changes before upgrading; do not use the internal database representation as a wire format.
+For a local checkout with both features, use `operis = { path = "../operis", features = ["sqlite", "schedule"] }`. Operis 0.1.0 has been tested on Windows ARM64 (`aarch64-pc-windows-msvc`). Other targets have not been verified.
+
+## Upgrading during 0.x
+
+- **Rust API:** `operis = "0.1.0"` accepts compatible `0.1.x` updates, not `0.2.0`. We aim to keep the public API compatible within `0.1.x` and reserve breaking changes for a new minor version. Use `"=0.1.0"` to reproduce that exact release.
+- **Stored work:** A compatible Rust API does not guarantee that an older binary can reopen a file after a new feature writes to it. Check [storage compatibility](#recovery-and-storage-compatibility), close older clients and back up important files before upgrading.
+- **Host integrations:** Version your network protocol separately. Do not use the internal database representation as a wire format.
 
 ## Hand work to another participant
 
@@ -285,7 +312,7 @@ For example, if a `Begin` reply is lost, its local commit may be uncertain. A re
 
 ## Persist work with SQLite
 
-Enable the optional `sqlite` feature on `operis`. Run `cargo run --locked --features sqlite --example persistent_task` for a temporary-file example. The bundled SQLite build needs a C compiler. The default library does not include the DB driver. No database server or global Tokio runtime is required. The example uses a development-only executor. In an async application, await the methods directly on the host's executor.
+Enable the optional `sqlite` feature on `operis`. Run `cargo run --locked --features sqlite --example persistent_task` for a temporary-file example. The bundled SQLite build needs a C compiler. The default library does not include the DB driver. No database server or global Tokio runtime is required. To run the snippet below in your own app, enable `sqlite` and add `futures-lite = "2"` and `tempfile = "3"` under `[dependencies]` for the example executor and temporary directory. In an async application, await the methods directly on the host's executor.
 
 ```rust
 fn main() -> Result<(), operis::Error> {
