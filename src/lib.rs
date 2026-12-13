@@ -1,5 +1,9 @@
 //! Track work in memory or use the optional `sqlite` feature for durable workspaces.
 //! The default memory API requires no database, background worker, or async runtime.
+//! Assigning a task does not grant access. The host uses [`Operis::set_access`] and selects a [`Session`].
+//! For a handoff, parse the displayed [`TaskId`] in the same workspace and read the current task and history.
+//! Look up prior attempts with [`Session::executions`] and check [`Review::reconciliation_required`] before retrying an external action.
+//! Enable `sqlite` to reopen persistent workspaces and `schedule` for host-driven occurrences.
 //!
 //! ```
 //! use operis::{Operis, TaskStatus};

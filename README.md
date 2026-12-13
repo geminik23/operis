@@ -14,6 +14,15 @@ Operis is designed to keep that work together as one task, even when the people,
 
 Run `cargo run --locked --example manual_task` from this checkout. No database, server, model key, or async runtime is required.
 
+To use the source from your own Rust application, put the application and the `operis` checkout in sibling directories and add this entry to the application's `Cargo.toml`:
+
+```toml
+[dependencies]
+operis = { path = "../operis" }
+```
+
+Use the following as the application's `src/main.rs` and run `cargo run` there. The same task ID survives the edit and completion. You should see three history entries in order: `Created`, `GoalUpdated`, `Completed`. The in-memory workspace itself does not survive process exit.
+
 ```rust
 use operis::{Error, Operis, TaskId, TaskStatus};
 
@@ -134,6 +143,12 @@ Use the same `Command::Execution` actions with `SqliteSession::submit(...).await
 - `Connect` binds a confirmed external source/key to one run across the workspace. Reconnect by reading the same run, not by claiming another. For external attempts report `Failed` or `Succeeded` only after connection. Failure or proven non-delivery permits an explicit new claim for the same request. A completed request cannot run again. An owner or requester can cancel a pending or connected request locally; cancellation does not stop an external program. Unknown delivery must be reconciled first.
 - Success can have no value, a count, flag or text, with an independent optional artifact reference and evidence class. A result never automatically closes the task. `RequireEvidence(Some(class))` makes explicit acceptance of a matching current success mandatory. The host vouches for the evidence; Operis checks identity, class, input freshness and completion requirements, not the truth of the result.
 - `Input::Goal` survives a handoff. Use `Input::Assignee` for account-dependent work. Select attached references through `materials` and notify Operis with `MaterialChanged` when the host's data changes. Detaching a selected input also invalidates it. New goals, required links or evidence requirements invalidate old results without erasing them. `is_current` checks inputs, not success or authority. Acceptance checks again at commit time.
+
+### Resume a handoff
+
+With [SQLite storage](#persist-work-with-sqlite), keep the workspace location, authenticated actor mapping and displayed `TaskId` in the host. After reopening, select the reviewer's session, parse the task ID, and use `get`, `history` and `executions` to find the contributors and previous runs. Use the `RunId` returned by that log rather than parsing a formatted correlation key. Check `is_current` as well as the outcome: a change of reviewer alone preserves a goal-based result, but changing the goal invalidates it.
+
+Check `blockers` for prerequisites and `review` for unresolved sends. An empty `effects` list does not override `reconciliation_required`. Let the authorized participant confirm the original attempt with the provider. Separate reads are not a single snapshot. Re-read before a change and handle `StaleRevision` by reconsidering the action, not by resubmitting with an updated revision unconditionally.
 
 ## Review changes and track external effects
 
@@ -292,6 +307,12 @@ Close older applications and back up important files before upgrading. Older bui
 - If a task submission returns `Error::OutcomeUnknown`, or its future is dropped after dispatch, the change may have committed. Retry the **same** `CommandId` and input with current read access; never assume it failed or generate a replacement key. Host administration calls have no command receipts. `close` closes that connection and its sessions. Other connections are independent.
 
 There is no identity provider, built-in executor, provider connector or automatic task processing yet.
+
+## Check an independent consumer
+
+From a source checkout, run `python tests/consumer/verify.py` with Python 3.9+, Git, a locally installed rustup `stable` toolchain, a C compiler for bundled SQLite and a populated Cargo registry cache. This opt-in check uses the SDK at Git `HEAD` and the current `tests/consumer/` application, not uncommitted library edits. It builds in a new system temporary directory outside the checkout, resolves a fresh application lockfile offline and checks default, `schedule`, `sqlite` and `sqlite,schedule` separately. It refuses inherited Cargo configuration overrides. The normal SDK test command does not run these separate builds.
+
+The application prints `Completed: Review the monthly report`. Its handoff test also tries assignment without access and expects `NotFound`. The SQLite scenarios reopen the file under another participant and check an unanswered send against a local stand-in, not a live mail service. No model key or service credentials are needed. Missing or yanked cached dependencies can prevent fresh offline resolution even if the SDK's own locked build works. Prepare the missing crates before retrying; do not copy the SDK lockfile into the app.
 
 ## Longer-term design goals
 
